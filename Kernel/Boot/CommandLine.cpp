@@ -174,11 +174,6 @@ UNMAP_AFTER_INIT bool CommandLine::is_pci_disabled() const
     return lookup("pci"sv).value_or("ecam"sv) == "none"sv;
 }
 
-UNMAP_AFTER_INIT bool CommandLine::is_legacy_time_enabled() const
-{
-    return lookup("time"sv).value_or("modern"sv) == "legacy"sv;
-}
-
 bool CommandLine::is_pc_speaker_enabled() const
 {
     auto value = lookup("pcspeaker"sv).value_or("off"sv);
@@ -209,8 +204,10 @@ UNMAP_AFTER_INIT AcpiFeatureLevel CommandLine::acpi_feature_level() const
     auto value = kernel_command_line().lookup("acpi"sv).value_or("limited"sv);
     if (value == "limited"sv)
         return AcpiFeatureLevel::Limited;
+#if !ARCH(X86_64)
     if (value == "off"sv)
         return AcpiFeatureLevel::Disabled;
+#endif
     if (value == "on"sv)
         return AcpiFeatureLevel::Enabled;
     PANIC("Unknown ACPI feature level: {}", value);
