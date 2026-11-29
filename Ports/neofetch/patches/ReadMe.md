@@ -1,7 +1,7 @@
-# Patches for neofetch on SerenityOS
+# Patches for neofetch on SilkOS
 
 ## `0001-Add-support-for-serenity.patch`
 
-Add support for serenity
+Add support for SerenityOS and SilkOS
 
 

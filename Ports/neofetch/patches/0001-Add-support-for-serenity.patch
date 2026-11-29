@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Liav A <liavalb@gmail.com>
 Date: Tue, 25 Oct 2022 22:06:54 +0300
-Subject: [PATCH] Add support for serenity
+Subject: [PATCH] Add support for SerenityOS and SilkOS
 
 Co-Authored-By: Andreas Kling <kling@serenityos.org>
 Co-Authored-By: Nico Weber <thakis@chromium.org>
@@ -27,7 +27,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
          AIX)      os=AIX ;;
          IRIX*)    os=IRIX ;;
          FreeMiNT) os=FreeMiNT ;;
-+        SerenityOS) os=SerenityOS ;;
++        SerenityOS|SilkOS) os=$kernel_name ;;
  
          Linux|GNU*)
              os=Linux
@@ -36,8 +36,8 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
              distro=FreeMiNT
          ;;
 +
-+        SerenityOS)
-+            distro=SerenityOS
++        SerenityOS|SilkOS)
++            distro=$os
 +        ;;
      esac
  
@@ -72,7 +72,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
              fi
          ;;
  
-+        SerenityOS)
++        SerenityOS|SilkOS)
 +            if [[ -r /sys/kernel/uptime ]]; then
 +                s=$(< /sys/kernel/uptime)
 +                s=${s/.*}
@@ -90,7 +90,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
          off) shell="${SHELL##*/} " ;;
      esac
  
-+    [[ "$os" == SerenityOS ]] && shell="SerenityOS Shell "
++    [[ "$os" == SerenityOS || "$os" == SilkOS ]] && shell="$os Shell "
 +
      [[ $shell_version != on ]] && return
  
@@ -121,7 +121,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
              speed="$(awk -F '[:.M]' '/Clocking:/ {printf $2}' /kern/cpuinfo)"
          ;;
 +
-+        "SerenityOS")
++        "SerenityOS"|"SilkOS")
 +            cpu="$(jq -r '.[0].brand' /sys/kernel/cpuinfo)"
 +            # `cpu` will contain "@ [speed]GHz" and to be super correct we
 +            # have to cut that off and store it in `speed` only for neofetch
@@ -134,7 +134,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
              mem_used="$((mem_used / 1024))"
          ;;
  
-+        "SerenityOS")
++        "SerenityOS"|"SilkOS")
 +            memstat="$(cat /sys/kernel/memstat)"
 +            physical_allocated="$(echo $memstat | jq .physical_allocated)"
 +            physical_available="$(echo $memstat | jq .physical_available)"
@@ -150,7 +150,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
      # Fix weird output when the function is run multiple times.
      unset gtk2_theme gtk3_theme theme path
  
-+    if [[ "$os" == "SerenityOS" ]]; then
++    if [[ "$os" == "SerenityOS" || "$os" == "SilkOS" ]]; then
 +        theme=$(ini /etc/WindowServer.ini Theme Name)
 +        if [ -z "$theme" ]; then
 +            theme="Default"
@@ -174,7 +174,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
          *)              term="${TERM_PROGRAM/\.app}" ;;
      esac
  
-+    [[ "$os" == SerenityOS ]] && term="SerenityOS Terminal"
++    [[ "$os" == SerenityOS || "$os" == SilkOS ]] && term="$os Terminal"
 +
      # Most likely TosWin2 on FreeMiNT - quick check
      [[ "$TERM" == "tw52" || "$TERM" == "tw100" ]] && term="TosWin2"
@@ -239,7 +239,7 @@ index 1e4b56462a08dd1ea27fcb21acc6da22f9b6a477..3c111b3207a2abd8107553d353dde9ba
  EOF
          ;;
  
-+        "SerenityOS"*)
++        "SerenityOS"*|"SilkOS"*)
 +            set_colors 3 1 7 8 15
 +            read -rd '' ascii_data <<'EOF'
 +${c4}    _         __       
