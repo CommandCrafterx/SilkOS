@@ -8,6 +8,7 @@
 #include <AK/Debug.h>
 #include <AK/Endian.h>
 #include <LibCore/System.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibSSH/DataTypes.h>
 #include <LibSSH/Session.h>
 
@@ -87,6 +88,8 @@ ErrorOr<void> Server::handle_packet(FixedMemoryStream& stream)
     switch (type) {
     case FXPMessageID::OPEN:
         return handle_open(stream);
+    case FXPMessageID::OPENDIR:
+        return handle_open_dir(stream);
     case FXPMessageID::READ:
         return handle_read(stream);
     case FXPMessageID::STAT:
@@ -103,6 +106,12 @@ ErrorOr<void> Server::handle_packet(FixedMemoryStream& stream)
         return handle_setstat(stream, StatType::FStat);
     case FXPMessageID::CLOSE:
         return handle_close(stream);
+    case FXPMessageID::READDIR:
+        return handle_read_dir(stream);
+    case FXPMessageID::REALPATH:
+        return handle_real_path(stream);
+    case FXPMessageID::READLINK:
+        return handle_read_link(stream);
     default:
         dbgln_if(SSH_DEBUG, "Received packet with type: {}", to_underlying(type));
         return Error::from_string_literal("Unknown packet type");
@@ -122,7 +131,7 @@ ErrorOr<void> Server::handle_stat(FixedMemoryStream& stream, StatType type)
         case StatType::LStat:
             return Core::System::lstat(path_or_handle);
         case StatType::FStat: {
-            auto fd = TRY(find_file(path_or_handle))->file->fd();
+            auto fd = TRY(find_file(path_or_handle))->file()->fd();
             return Core::System::fstat(fd);
         }
         case StatType::Normal:
@@ -132,14 +141,7 @@ ErrorOr<void> Server::handle_stat(FixedMemoryStream& stream, StatType type)
     }();
 
     if (maybe_stat.is_error()) {
-        auto const& error = maybe_stat.error();
-        VERIFY(error.is_errno());
-        if (error.code() == ENOENT)
-            TRY(send_status_message(id, FXStatus::NO_SUCH_FILE));
-        else if (error.code() == EACCES)
-            TRY(send_status_message(id, FXStatus::PERMISSION_DENIED));
-        else
-            TRY(send_status_message(id, FXStatus::FAILURE));
+        TRY(send_status_message(id, maybe_stat.error()));
         return {};
     }
 
@@ -174,7 +176,7 @@ ErrorOr<void> Server::handle_setstat(FixedMemoryStream& stream, StatType type)
 
     Optional<int> maybe_fd {};
     if (type == StatType::FStat)
-        maybe_fd = TRY(find_file(path_or_handle))->file->fd();
+        maybe_fd = TRY(find_file(path_or_handle))->file()->fd();
 
     auto maybe_error = [&] -> ErrorOr<void> {
         if (attr.size.has_value()) {
@@ -255,12 +257,19 @@ static ErrorOr<CoreAndPosixFlags> convert_pflags(PFlag& pflags)
         open_flags |= O_RDONLY;
         open_mode = Core::File::OpenMode::Read;
     }
+    if (consume(pflags, PFlag::APPEND))
+        open_flags |= O_APPEND;
     if (consume(pflags, PFlag::CREAT))
         open_flags |= O_CREAT;
+    if (consume(pflags, PFlag::TRUNC))
+        open_flags |= O_TRUNC;
+    if (consume(pflags, PFlag::EXCL))
+        open_flags |= O_EXCL;
 
-    // FIXME: Support other pflags.
-    if (pflags != PFlag::None)
+    if (pflags != PFlag::None) {
+        dbgln("Unsupported PFlag: {}", to_underlying(pflags));
         return Error::from_string_literal("Unsupported pflags");
+    }
 
     return CoreAndPosixFlags { open_mode, open_flags };
 }
@@ -289,8 +298,8 @@ ErrorOr<void> Server::handle_open(FixedMemoryStream& stream)
     // "The response to this message will be either SSH_FXP_HANDLE (if the
     //   operation is successful) or SSH_FXP_STATUS (if the operation fails)."
     if (maybe_fd.is_error()) {
-        // FIXME: Send SSH_FXP_STATUS.
-        return maybe_fd.release_error();
+        TRY(send_status_message(id, maybe_fd.error()));
+        return {};
     }
 
     m_open_files.empend(TRY(Core::File::adopt_fd(maybe_fd.value(), open_mode)),
@@ -301,6 +310,160 @@ ErrorOr<void> Server::handle_open(FixedMemoryStream& stream)
     return {};
 }
 
+// 6.7 Scanning Directories
+ErrorOr<void> Server::handle_open_dir(FixedMemoryStream& stream)
+{
+    // "The SSH_FXP_OPENDIR opens a directory for reading."
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto path = TRY(decode_string(stream));
+
+    auto maybe_error = [&] -> ErrorOr<void> {
+        // "This will return an error if the path does not specify a directory or if
+        // the directory is not readable."
+
+        auto fd = TRY(Core::System::open(StringView { path.bytes() }, O_RDONLY));
+        ArmedScopeGuard close_fd = [&] { close(fd); };
+        auto* dir = TRY(Core::System::fdopendir(fd));
+
+        m_open_files.empend(
+            TRY(Core::File::adopt_fd(fd, Core::File::OpenMode::Read, Core::File::ShouldCloseFileDescriptor::No)),
+            Crypto::Hash::MD5::hash(path),
+            ByteString { path.bytes() },
+            dir);
+        close_fd.disarm();
+
+        return {};
+    }();
+
+    // "The server will respond to this request with either a SSH_FXP_HANDLE or
+    // a SSH_FXP_STATUS message."
+    if (maybe_error.is_error()) {
+        TRY(send_status_message(id, maybe_error.error()));
+        return {};
+    }
+
+    TRY(send_file_handle(id, m_open_files.last()));
+    return {};
+}
+
+namespace {
+
+// 7. Responses from the Server to the Client
+struct NameEntry {
+    ByteString filename;
+    ByteString longname;
+    Attributes attrs;
+};
+
+ErrorOr<ByteBuffer> make_fxp_name_packet(u32 id, Vector<NameEntry>& entries)
+{
+    AllocatingMemoryStream stream;
+
+    TRY(stream.write_value(FXPMessageID::NAME));
+    TRY(stream.write_value<NetworkOrdered<u32>>(id));
+    TRY(stream.write_value<NetworkOrdered<u32>>(entries.size()));
+    for (auto const& entry : entries) {
+        TRY(encode_string(stream, entry.filename));
+        TRY(encode_string(stream, entry.longname));
+        TRY(entry.attrs.encode(stream));
+    }
+
+    return TRY(stream.read_until_eof());
+}
+
+}
+
+// 6.7 Scanning Directories
+ErrorOr<void> Server::handle_read_dir(FixedMemoryStream& stream)
+{
+    // "Once the directory has been successfully opened, files (and
+    // directories) contained in it can be listed using SSH_FXP_READDIR
+    // requests."
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto handle = TRY(decode_string(stream));
+
+    auto file = TRY(find_file(handle));
+
+    // "It is a protocol error to attempt to use an ordinary file handle returned by SSH_FXP_OPEN."
+    if (!file->dir_entry() || file->path().is_empty())
+        return Error::from_errno(ENOTDIR);
+
+    // "One or more names may be returned at a time."
+    Vector<NameEntry> files;
+    static constexpr u32 TOTAL_RETURNED_ENTRIES = 20;
+    for (u32 i = 0; i < TOTAL_RETURNED_ENTRIES; ++i) {
+        auto* entry = readdir(file->dir_entry());
+
+        if (!entry)
+            break;
+
+        auto realpath = ByteString::formatted("{}/{}", file->path(), entry->d_name);
+
+        struct stat st {};
+        auto maybe_stat = Core::System::lstat(realpath);
+        if (!maybe_stat.is_error())
+            st = maybe_stat.release_value();
+
+        files.empend(NameEntry { .filename = ByteString { entry->d_name },
+            .longname = ByteString {},
+            .attrs = Attributes::from_stat(st) });
+    }
+
+    if (!files.is_empty()) {
+        auto name_packet = TRY(make_fxp_name_packet(id, files));
+        TRY(write_packet(name_packet));
+    } else {
+        // "[...] SSH_FX_EOF if there are no more files in the directory."
+        TRY(send_status_message(id, FXStatus::FX_EOF));
+    }
+
+    return {};
+}
+
+ErrorOr<void> Server::read_path_and_reply_fxp_name(FixedMemoryStream& stream, Function<ErrorOr<ByteString>(StringView)> syscall)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto path = TRY(decode_string(stream));
+
+    auto packet_or_error = [&] -> ErrorOr<ByteBuffer> {
+        auto absolute_path = TRY(syscall(StringView { path }));
+
+        // "The server will respond with a SSH_FXP_NAME packet containing
+        // only one name and a dummy attributes value."
+        Vector<NameEntry> entry;
+        entry.empend(NameEntry {
+            .filename = move(absolute_path),
+            .longname = ByteString {},
+            .attrs = {},
+        });
+
+        return make_fxp_name_packet(id, entry);
+    }();
+
+    if (packet_or_error.is_error()) {
+        TRY(send_status_message(id, packet_or_error.release_error()));
+        return {};
+    }
+
+    TRY(write_packet(packet_or_error.release_value()));
+
+    return {};
+}
+
+// 6.10 Dealing with Symbolic links
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.10
+ErrorOr<void> Server::handle_read_link(FixedMemoryStream& stream)
+{
+    return read_path_and_reply_fxp_name(stream, [](StringView path) { return FileSystem::read_link(path); });
+}
+
+// 6.11 Canonicalizing the Server-Side Path Name
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.11
+ErrorOr<void> Server::handle_real_path(FixedMemoryStream& stream)
+{
+    return read_path_and_reply_fxp_name(stream, [](StringView path) { return FileSystem::real_path(path); });
+}
+
 // 7. Responses from the Server to the Client
 // https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-7
 ErrorOr<void> Server::send_file_handle(u32 id, File const& file)
@@ -308,7 +471,7 @@ ErrorOr<void> Server::send_file_handle(u32 id, File const& file)
     AllocatingMemoryStream stream;
     TRY(stream.write_value(FXPMessageID::HANDLE));
     TRY(stream.write_value<NetworkOrdered<u32>>(id));
-    TRY(encode_string(stream, file.handle.bytes()));
+    TRY(encode_string(stream, file.handle().bytes()));
 
     auto packet = TRY(stream.read_until_eof());
     TRY(write_packet(packet));
@@ -320,7 +483,7 @@ ErrorOr<void> Server::handle_close(FixedMemoryStream& stream)
     u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
     auto handle = TRY(decode_string(stream));
 
-    if (m_open_files.remove_first_matching([&](auto const& file) { return file.handle.bytes() == handle; }))
+    if (m_open_files.remove_first_matching([&](auto const& file) { return file.handle().bytes() == handle; }))
         return send_status_message(id, FXStatus::OK);
 
     return send_status_message(id, FXStatus::FAILURE);
@@ -329,7 +492,7 @@ ErrorOr<void> Server::handle_close(FixedMemoryStream& stream)
 ErrorOr<Server::File*> Server::find_file(ReadonlyBytes handle)
 {
     auto maybe_file = m_open_files.first_matching([&](auto const& file) {
-        return file.handle.bytes() == handle;
+        return file.handle().bytes() == handle;
     });
 
     if (maybe_file.has_value())
@@ -351,7 +514,6 @@ ErrorOr<void> Server::handle_read(FixedMemoryStream& stream)
 
     // "If an error occurs or EOF is encountered before reading any
     //   data, the server will respond with SSH_FXP_STATUS."
-    // FIXME: Send FXP_STATUS
     ByteBuffer buffer;
     bool should_send_eof { false };
     auto operation_result = [&]() -> ErrorOr<void> {
@@ -363,7 +525,7 @@ ErrorOr<void> Server::handle_read(FixedMemoryStream& stream)
         while (!last_read.has_value() || last_read.value() != 0) {
             if (read == buffer.size())
                 break;
-            last_read = TRY(Core::System::pread(file.file->fd(), buffer.bytes().slice(read), offset + read));
+            last_read = TRY(Core::System::pread(file.file()->fd(), buffer.bytes().slice(read), offset + read));
             read += *last_read;
         }
 
@@ -377,8 +539,8 @@ ErrorOr<void> Server::handle_read(FixedMemoryStream& stream)
     }();
 
     if (operation_result.is_error()) {
-        // FIXME: Send SSH_FXP_STATUS
-        return operation_result.release_error();
+        TRY(send_status_message(id, operation_result.error()));
+        return {};
     }
 
     if (should_send_eof)
@@ -402,7 +564,7 @@ ErrorOr<void> Server::handle_write(FixedMemoryStream& stream)
 
     u64 written = 0;
     while (written < data.size()) {
-        written += TRY(Core::System::pwrite(file.file->fd(), data.bytes().slice(written), offset + written));
+        written += TRY(Core::System::pwrite(file.file()->fd(), data.bytes().slice(written), offset + written));
     }
 
     TRY(send_status_message(id, FXStatus::OK));
@@ -438,6 +600,18 @@ ErrorOr<void> Server::send_status_message(u32 id, FXStatus status)
 
     auto packet = TRY(stream.read_until_eof());
     TRY(write_packet(packet));
+    return {};
+}
+
+ErrorOr<void> Server::send_status_message(u32 id, Error const& error)
+{
+    VERIFY(error.is_errno());
+    if (error.code() == ENOENT)
+        TRY(send_status_message(id, FXStatus::NO_SUCH_FILE));
+    else if (error.code() == EACCES)
+        TRY(send_status_message(id, FXStatus::PERMISSION_DENIED));
+    else
+        TRY(send_status_message(id, FXStatus::FAILURE));
     return {};
 }
 
