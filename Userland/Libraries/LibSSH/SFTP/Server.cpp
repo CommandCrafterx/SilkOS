@@ -75,6 +75,12 @@ ErrorOr<void> Server::send_version_message()
     // Protocol version
     TRY(stream.write_value<NetworkOrdered<u32>>(3));
 
+    // Extensions
+
+    // https://www.sftp.net/spec/openssh-sftp-extensions.txt
+    TRY(encode_string(stream, "statvfs@openssh.com"sv));
+    TRY(encode_string(stream, "2"sv));
+
     auto packet = TRY(stream.read_until_eof());
 
     TRY(write_packet(packet));
@@ -108,10 +114,22 @@ ErrorOr<void> Server::handle_packet(FixedMemoryStream& stream)
         return handle_close(stream);
     case FXPMessageID::READDIR:
         return handle_read_dir(stream);
+    case FXPMessageID::MKDIR:
+        return handle_mkdir(stream);
+    case FXPMessageID::RMDIR:
+        return handle_rmdir(stream);
     case FXPMessageID::REALPATH:
         return handle_real_path(stream);
     case FXPMessageID::READLINK:
         return handle_read_link(stream);
+    case FXPMessageID::REMOVE:
+        return handle_remove(stream);
+    case FXPMessageID::RENAME:
+        return handle_rename(stream);
+    case FXPMessageID::SYMLINK:
+        return handle_symlink(stream);
+    case FXPMessageID::EXTENDED:
+        return handle_extended(stream);
     default:
         dbgln_if(SSH_DEBUG, "Received packet with type: {}", to_underlying(type));
         return Error::from_string_literal("Unknown packet type");
@@ -183,33 +201,32 @@ ErrorOr<void> Server::handle_setstat(FixedMemoryStream& stream, StatType type)
             if (type == StatType::FStat)
                 TRY(Core::System::ftruncate(*maybe_fd, *attr.size));
             else
-                dbgln("FIXME: FSETSTAT should set file size");
+                TRY(Core::System::truncate(path_or_handle, *attr.size));
         }
-        if (attr.uid.has_value()) {
-            VERIFY(attr.gid.has_value());
-            dbgln("FIXME: FSETSTAT should set user/group");
+        if (attr.uid.has_value() || attr.gid.has_value()) {
+            if (type == StatType::FStat)
+                TRY(Core::System::fchown(*maybe_fd, attr.uid.value_or(-1), attr.gid.value_or(-1)));
+            else
+                TRY(Core::System::chown(path_or_handle, attr.uid.value_or(-1), attr.gid.value_or(-1)));
         }
         if (attr.mode.has_value()) {
-            dbgln("FIXME: FSETSTAT should set mode");
+            if (type == StatType::FStat)
+                TRY(Core::System::fchmod(*maybe_fd, *attr.mode));
+            else
+                TRY(Core::System::chmod(path_or_handle, *attr.mode));
         }
         if (attr.atim.has_value()) {
             VERIFY(attr.mtim.has_value());
-            dbgln("FIXME: FSETSTAT should set atim/mtim");
+            if (type == StatType::FStat)
+                dbgln("FIXME: FSETSTAT should set atim/mtim"); // Serenity lacks futimens or equivalent.
+            else
+                TRY(Core::System::utime(path_or_handle, utimbuf { *attr.atim, *attr.mtim }));
         }
         return {};
     }();
 
-    if (maybe_error.is_error()) {
-        auto const& error = maybe_error.error();
-        VERIFY(error.is_errno());
-        if (error.code() == ENOENT)
-            TRY(send_status_message(id, FXStatus::NO_SUCH_FILE));
-        else if (error.code() == EACCES)
-            TRY(send_status_message(id, FXStatus::PERMISSION_DENIED));
-        else
-            TRY(send_status_message(id, FXStatus::FAILURE));
-        return {};
-    }
+    if (maybe_error.is_error())
+        return send_status_message(id, maybe_error.error());
 
     TRY(send_status_message(id, FXStatus::OK));
     return {};
@@ -420,6 +437,36 @@ ErrorOr<void> Server::handle_read_dir(FixedMemoryStream& stream)
     return {};
 }
 
+// 6.6 Creating and Deleting Directories
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.6
+ErrorOr<void> Server::handle_mkdir(FixedMemoryStream& stream)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto path = TRY(decode_string(stream));
+    auto attributes = TRY(Attributes::from_stream(stream));
+
+    if (attributes.size.has_value() || attributes.uid.has_value() || attributes.gid.has_value() || attributes.atim.has_value() || attributes.mtim.has_value()) {
+        // FIXME: Handle these options.
+        return Error::from_string_literal("Received mkdir request with attributes.");
+    }
+
+    if (auto maybe_error = Core::System::mkdir(path, attributes.mode.value_or(0755)); maybe_error.is_error())
+        return send_status_message(id, maybe_error.release_error());
+    return send_status_message(id, FXStatus::OK);
+}
+
+// 6.6 Creating and Deleting Directories
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.6
+ErrorOr<void> Server::handle_rmdir(FixedMemoryStream& stream)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto path = TRY(decode_string(stream));
+
+    if (auto maybe_error = Core::System::rmdir(path); maybe_error.is_error())
+        return send_status_message(id, maybe_error.release_error());
+    return send_status_message(id, FXStatus::OK);
+}
+
 ErrorOr<void> Server::read_path_and_reply_fxp_name(FixedMemoryStream& stream, Function<ErrorOr<ByteString>(StringView)> syscall)
 {
     u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
@@ -462,6 +509,58 @@ ErrorOr<void> Server::handle_read_link(FixedMemoryStream& stream)
 ErrorOr<void> Server::handle_real_path(FixedMemoryStream& stream)
 {
     return read_path_and_reply_fxp_name(stream, [](StringView path) { return FileSystem::real_path(path); });
+}
+
+// 6.5 Removing and Renaming Files
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.5
+ErrorOr<void> Server::handle_remove(FixedMemoryStream& stream)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto path = TRY(decode_string(stream));
+
+    if (auto maybe_error = Core::System::unlink(path); maybe_error.is_error())
+        return send_status_message(id, maybe_error.release_error());
+    return send_status_message(id, FXStatus::OK);
+}
+
+// 6.5 Removing and Renaming Files
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.5
+ErrorOr<void> Server::handle_rename(FixedMemoryStream& stream)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto oldpath = TRY(decode_string(stream));
+    auto newpath = TRY(decode_string(stream));
+
+    auto maybe_error = [&] -> ErrorOr<void> {
+        // "It is an error if there already exists a file
+        //  with the name specified by newpath."
+        if (FileSystem::exists(newpath))
+            return Error::from_errno(EEXIST);
+        TRY(Core::System::rename(oldpath, newpath));
+        return {};
+    }();
+
+    if (maybe_error.is_error())
+        return send_status_message(id, maybe_error.release_error());
+    return send_status_message(id, FXStatus::OK);
+}
+
+// 6.10 Dealing with Symbolic links
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-6.10
+ErrorOr<void> Server::handle_symlink(FixedMemoryStream& stream)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto spec_linkpath = TRY(decode_string(stream));
+    auto spec_targetpath = TRY(decode_string(stream));
+
+    // SHENANIGANS: Some implementations (e.g. OpenSSH) got the argument order wrong,
+    //              to be compatible with them, we also invert the arguments.
+    auto& targetpath = spec_linkpath;
+    auto& linkpath = spec_targetpath;
+
+    if (auto maybe_error = Core::System::symlink(targetpath, linkpath); maybe_error.is_error())
+        return send_status_message(id, maybe_error.release_error());
+    return send_status_message(id, FXStatus::OK);
 }
 
 // 7. Responses from the Server to the Client
@@ -569,6 +668,62 @@ ErrorOr<void> Server::handle_write(FixedMemoryStream& stream)
 
     TRY(send_status_message(id, FXStatus::OK));
 
+    return {};
+}
+
+// 8. Vendor-Specific Extensions
+// https://datatracker.ietf.org/doc/html/draft-ietf-secsh-filexfer-02#section-8
+ErrorOr<void> Server::handle_extended(FixedMemoryStream& stream)
+{
+    u32 id = TRY(stream.read_value<NetworkOrdered<u32>>());
+    auto extended_request = TRY(decode_string(stream));
+    auto request_view = StringView { extended_request };
+
+    if (request_view == "statvfs@openssh.com"sv)
+        return handle_extended_statvfs(stream, id);
+
+    return send_status_message(id, FXStatus::FAILURE);
+}
+
+// 3.4. sftp: Extension requests "statvfs@openssh.com" and "fstatvfs@openssh.com"
+// https://www.sftp.net/spec/openssh-sftp-extensions.txt
+static ErrorOr<ByteBuffer> make_extended_reply_statvfs_packet(u32 id, struct statvfs const& st)
+{
+    AllocatingMemoryStream inner;
+    TRY(inner.write_value(FXPMessageID::EXTENDED_REPLY));
+    TRY(inner.write_value<NetworkOrdered<u32>>(id));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_bsize));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_frsize));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_blocks));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_bfree));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_bavail));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_files));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_ffree));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_favail));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_fsid));
+    // "#define SSH_FXE_STATVFS_ST_RDONLY	0x1	/* read-only */
+    //  #define SSH_FXE_STATVFS_ST_NOSUID	0x2	/* no setuid */"
+    u64 ssh_flag = (st.f_flag & ST_RDONLY ? 0x1u : 0u) | (st.f_flag & ST_NOSUID ? 0x2u : 0u);
+    TRY(inner.write_value<NetworkOrdered<u64>>(ssh_flag));
+    TRY(inner.write_value<NetworkOrdered<u64>>(st.f_namemax));
+
+    return inner.read_until_eof();
+}
+
+// 3.4. sftp: Extension requests "statvfs@openssh.com" and "fstatvfs@openssh.com"
+// https://www.sftp.net/spec/openssh-sftp-extensions.txt
+ErrorOr<void> Server::handle_extended_statvfs(FixedMemoryStream& stream, u32 id)
+{
+    // "These requests correspond to the statvfs and fstatvfs POSIX system interfaces."
+    auto path = TRY(decode_string(stream));
+
+    auto result_or_error = Core::System::statvfs(path);
+
+    if (result_or_error.is_error())
+        return send_status_message(id, result_or_error.error());
+
+    auto packet = TRY(make_extended_reply_statvfs_packet(id, result_or_error.value()));
+    TRY(write_packet(packet));
     return {};
 }
 

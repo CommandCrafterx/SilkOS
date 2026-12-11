@@ -100,10 +100,19 @@ private:
     ErrorOr<void> handle_write(FixedMemoryStream& stream);
 
     ErrorOr<void> handle_read_dir(FixedMemoryStream& stream);
+    ErrorOr<void> handle_mkdir(FixedMemoryStream& stream);
+    ErrorOr<void> handle_rmdir(FixedMemoryStream& stream);
 
     ErrorOr<void> read_path_and_reply_fxp_name(FixedMemoryStream& stream, Function<ErrorOr<ByteString>(StringView)>);
     ErrorOr<void> handle_real_path(FixedMemoryStream& stream);
     ErrorOr<void> handle_read_link(FixedMemoryStream& stream);
+
+    ErrorOr<void> handle_remove(FixedMemoryStream& stream);
+    ErrorOr<void> handle_rename(FixedMemoryStream& stream);
+    ErrorOr<void> handle_symlink(FixedMemoryStream& stream);
+
+    ErrorOr<void> handle_extended(FixedMemoryStream& stream);
+    ErrorOr<void> handle_extended_statvfs(FixedMemoryStream& stream, u32 id);
 
     ErrorOr<void> send_data(u32, ReadonlyBytes);
     ErrorOr<void> send_status_message(u32, FXStatus);
