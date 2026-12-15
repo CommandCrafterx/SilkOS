@@ -246,7 +246,6 @@ set(KERNEL_SOURCES
     Interrupts/IRQHandler.cpp
     Interrupts/PCIIRQHandler.cpp
     Interrupts/SharedIRQHandler.cpp
-    Interrupts/UnhandledInterruptHandler.cpp
     KSyms.cpp
     Memory/AddressSpace.cpp
     Memory/AnonymousVMObject.cpp
@@ -423,7 +422,6 @@ if ("${SERENITY_ARCH}" STREQUAL "x86_64")
         Arch/x86_64/Interrupts/APIC.cpp
         Arch/x86_64/Interrupts/IOAPIC.cpp
         Arch/x86_64/Interrupts/PIC.cpp
-        Arch/x86_64/Interrupts/PICSpuriousInterruptHandler.cpp
         Arch/x86_64/Time/APICTimer.cpp
         Arch/x86_64/Time/HPET.cpp
         Arch/x86_64/Time/HPETComparator.cpp
@@ -492,7 +490,7 @@ elseif("${SERENITY_ARCH}" STREQUAL "aarch64")
         Arch/aarch64/RPi/Watchdog.cpp
     )
     set(SOURCES_RUNNING_WITHOUT_MMU
-        Arch/aarch64/Exceptions.cpp
+        Arch/aarch64/ExceptionLevelSetup.cpp
         Arch/aarch64/MMU.cpp
         Arch/aarch64/pre_init.cpp
         Arch/aarch64/RPi/MMIO.cpp
@@ -507,9 +505,9 @@ elseif("${SERENITY_ARCH}" STREQUAL "aarch64")
         Arch/aarch64/CPUID.cpp
         Arch/aarch64/DebugOutput.cpp
         Arch/aarch64/Delay.cpp
+        Arch/aarch64/Exceptions.cpp
         Arch/aarch64/FPUState.S
         Arch/aarch64/InterruptManagement.cpp
-        Arch/aarch64/Interrupts.cpp
         Arch/aarch64/Interrupts/GICv2.cpp
         Arch/aarch64/Interrupts/GICv3.cpp
         Arch/aarch64/MainIdRegister.cpp
@@ -578,7 +576,6 @@ elseif("${SERENITY_ARCH}" STREQUAL "riscv64")
         Arch/riscv64/Delay.cpp
         Arch/riscv64/Entropy.cpp
         Arch/riscv64/InterruptManagement.cpp
-        Arch/riscv64/Interrupts.cpp
         Arch/riscv64/Interrupts/PLIC.cpp
         Arch/riscv64/MMU.cpp
         Arch/riscv64/PageDirectory.cpp
@@ -590,6 +587,7 @@ elseif("${SERENITY_ARCH}" STREQUAL "riscv64")
         Arch/riscv64/SBI.cpp
         Arch/riscv64/SmapDisabler.cpp
         Arch/riscv64/Timer.cpp
+        Arch/riscv64/Traps.cpp
         Arch/riscv64/trap_handler.S
 
         Bus/PCI/Controller/GenericECAMHostController.cpp

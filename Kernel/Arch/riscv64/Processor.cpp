@@ -5,7 +5,6 @@
  */
 
 #include <Kernel/API/RISCVExtensionBitmask.h>
-#include <Kernel/Arch/Interrupts.h>
 #include <Kernel/Arch/Processor.h>
 #include <Kernel/Arch/TrapFrame.h>
 #include <Kernel/Firmware/DeviceTree/DeviceTree.h>
@@ -206,8 +205,6 @@ void ProcessorBase::initialize(u32)
     self->m_info.emplace();
 
     RISCV64::CSR::write<RISCV64::CSR::Address::STVEC>(bit_cast<FlatPtr>(+asm_trap_handler));
-
-    initialize_interrupts();
 }
 
 [[noreturn]] void ProcessorBase::halt()

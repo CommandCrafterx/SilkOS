@@ -117,6 +117,11 @@ ErrorOr<NonnullRefPtr<Node>> Interpreter::find_node(NameString const& path, Nonn
     return resolve_alias(current_scope.release_nonnull());
 }
 
+ErrorOr<NonnullRefPtr<Node>> Interpreter::find_node_in_root(NameString const& path)
+{
+    return find_node(path, m_namespace_root);
+}
+
 ErrorOr<void> Interpreter::walk_tree(NonnullRefPtr<Node> tree_root, Function<ErrorOr<void>(NonnullRefPtr<Node>, u32)> callback) const
 {
     struct Entry {
@@ -213,7 +218,7 @@ ErrorOr<Object> Interpreter::finalize_value_opcode(OpcodeFrame& frame)
 
     case Opcode::PackageOp:
     case Opcode::VarPackageOp: {
-        auto num_elements = TRY(frame.operand(1).release_as<u64>());
+        auto num_elements = TRY(resolve_operand_as<u64>(frame.operand(1)));
 
         auto operands = frame.release_operands();
         operands.remove(0, 2);
@@ -260,8 +265,8 @@ ErrorOr<Object> Interpreter::finalize_value_opcode(OpcodeFrame& frame)
             }
         };
 
-        auto left = TRY(TRY(resolve_references(frame.operand(0)))->as<u64>());
-        auto right = TRY(TRY(resolve_references(frame.operand(1)))->as<u64>());
+        auto left = TRY(resolve_operand_as<u64>(frame.operand(0)));
+        auto right = TRY(resolve_operand_as<u64>(frame.operand(1)));
         auto& target = frame.operand(2);
 
         auto result = Object(calculate(frame.opcode(), left, right) & top_scope_frame.number_mask());
@@ -292,14 +297,14 @@ ErrorOr<Object> Interpreter::finalize_value_opcode(OpcodeFrame& frame)
             }
         };
 
-        auto left = TRY(TRY(resolve_references(frame.operand(0)))->as<u64>());
-        auto right = TRY(TRY(resolve_references(frame.operand(1)))->as<u64>());
+        auto left = TRY(resolve_operand_as<u64>(frame.operand(0)));
+        auto right = TRY(resolve_operand_as<u64>(frame.operand(1)));
 
         return Object(calculate(frame.opcode(), left, right));
     }
 
     case Opcode::LNotOp: {
-        auto operand = TRY(TRY(resolve_references(frame.operand(0)))->as<u64>());
+        auto operand = TRY(resolve_operand_as<u64>(frame.operand(0)));
         return Object(static_cast<u64>(!operand));
     }
 
@@ -308,10 +313,37 @@ ErrorOr<Object> Interpreter::finalize_value_opcode(OpcodeFrame& frame)
     case Opcode::Arg0Op... Opcode::Arg6Op:
         return ArgumentReference(to_underlying(frame.opcode()) - to_underlying(Opcode::Arg0Op));
 
+    case Opcode::CondRefOfOp: {
+        // FIXME: This is not fully implemented, cases like locals won't work
+        auto node = move(frame.operand(0));
+        auto target = move(frame.operand(1));
+
+        if (!node.is<NodeReference>() && !node.is_empty())
+            INTERPRETER_ERROR("Unsupported operand for CondRefOfOp", EINVAL, "Unsupported operand for CondRefOfOp");
+
+        bool is_present = !node.is_empty();
+
+        if (is_present) {
+            TRY(store(target, move(node)));
+            return u64(1);
+        }
+
+        return u64(0);
+    }
+
     case Opcode::StoreOp: {
         auto value = move(frame.operand(0));
         TRY(store(frame.operand(1), TRY(value.clone())));
         return value;
+    }
+
+    case Opcode::ToIntegerOp: {
+        auto* value = TRY(resolve_references(frame.operand(0)));
+        if (!value->is<u64>())
+            INTERPRETER_ERROR("Unsupported ToIntegerOp", EINVAL, "ToIntegerOp on not integer operands is not support yet");
+
+        TRY(store(frame.operand(1), TRY(value->clone())));
+        return value->clone();
     }
 
     case Opcode::NodeEvaluation: {
@@ -387,11 +419,19 @@ ErrorOr<void> Interpreter::finalize_term_opcode(OpcodeFrame& frame, TableStream&
         return {};
     }
 
+    case Opcode::EventOp: {
+        auto path = TRY(frame.operand(0).release_as<NameString>());
+
+        auto node = TRY(try_make_ref_counted<EventNode>());
+        TRY(top_scope_frame.insert_node(path, node));
+        return {};
+    }
+
     case Opcode::OpRegionOp: {
         auto path = TRY(frame.operand(0).release_as<NameString>());
         auto region_space = TRY(frame.operand(1).release_as<u64>());
-        auto region_offset = TRY(frame.operand(2).release_as<u64>());
-        auto region_length = TRY(frame.operand(3).release_as<u64>());
+        auto region_offset = TRY(resolve_operand_as<u64>(frame.operand(2)));
+        auto region_length = TRY(resolve_operand_as<u64>(frame.operand(3)));
 
         auto node = TRY(try_make_ref_counted<OperationRegionNode>(region_space, region_offset, region_length));
         TRY(top_scope_frame.insert_node(path, node));
@@ -445,9 +485,21 @@ ErrorOr<void> Interpreter::finalize_term_opcode(OpcodeFrame& frame, TableStream&
         return {};
     }
 
+    case Opcode::ThermalZoneOp: {
+        auto length = TRY(frame.operand(0).release_as<u64>());
+        auto path = TRY(frame.operand(1).release_as<NameString>());
+
+        auto node = TRY(try_make_ref_counted<ThermalZoneNode>());
+        TRY(top_scope_frame.insert_node(path, node));
+
+        auto scope_frame = ScopeFrame(m_namespace_root, node, frame.start(), frame.start() + length, m_loaded_tables.size() - 1, top_scope_frame.number_mask());
+        TRY(top_frame.scope_frames.try_append(move(scope_frame)));
+        return {};
+    }
+
     case Opcode::IfOp: {
         auto body_end = frame.start() + TRY(frame.operand(0).release_as<u64>());
-        auto condition = TRY(TRY(resolve_references(frame.operand(1)))->release_as<u64>());
+        auto condition = TRY(resolve_operand_as<u64>(frame.operand(1)));
 
         auto current_offset = stream.offset();
         TRY(stream.seek(body_end, SeekMode::SetPosition));
@@ -644,11 +696,21 @@ ErrorOr<void> Interpreter::read_operand(TableStream& stream, OperandType operand
         return {};
 
     case OperandType::SuperName:
+    case OperandType::OptionalSuperName:
     case OperandType::Target:
         DEBUG_LOG("Reading target...");
 
-        if (is_namestring_start(TRY(stream.peek_byte())))
-            INTERPRETER_ERROR("Unsupported target!", ENOTSUP, "Reading name strings as targets is not yet supported!");
+        if (is_namestring_start(TRY(stream.peek_byte()))) {
+            auto name_string = TRY(stream.read_name_string());
+            auto maybe_node = find_node(name_string, top_scope_frame.scope());
+            if (maybe_node.is_error() && operand == OperandType::OptionalSuperName) {
+                TRY(top_opcode_frame.finish_operand(Object(), stream.offset()));
+                return {};
+            }
+
+            TRY(top_opcode_frame.finish_operand(NodeReference(TRY(maybe_node)), stream.offset()));
+            return {};
+        }
 
         if (operand == OperandType::Target && TRY(stream.peek_byte()) == 0x00) {
             TRY(stream.read_value<u8>());
@@ -892,8 +954,13 @@ ErrorOr<Object*> Interpreter::resolve_reference(Object& reference)
         return &top_scope_frame.local(local_index);
     }
 
-    if (reference.is<NodeReference>())
-        INTERPRETER_ERROR("Resolving node references is not supported!", EINVAL, "Resolving node references is not supported yet!");
+    if (reference.is<NodeReference>()) {
+        auto node = MUST(reference.as<NodeReference>()).node();
+        if (node->type() == NodeType::Name)
+            return &static_ptr_cast<NameNode>(node)->data();
+
+        INTERPRETER_ERROR("Unsupported node reference", EINVAL, "Only name nodes can be resolved from node references for now");
+    }
 
     return &reference;
 }
@@ -936,8 +1003,16 @@ ErrorOr<void> Interpreter::store(Object const& target, Object value)
         return {};
     }
 
-    if (target.is<NodeReference>())
-        INTERPRETER_ERROR("Setting node values is not supported!", EINVAL, "Setting node values is not supported yet!");
+    if (target.is<NodeReference>()) {
+        auto node = MUST(target.as<NodeReference>()).node();
+        if (node->type() == NodeType::Name) {
+            auto name_node = static_ptr_cast<NameNode>(node);
+            name_node->set_data(move(value));
+            return {};
+        }
+
+        INTERPRETER_ERROR("Setting some node values is not supported!", EINVAL, "Setting node values of type {} is not yet supported!", node->kind());
+    }
 
     INTERPRETER_ERROR("Unsupported target type!", EINVAL, "Unsupported target type!");
 }

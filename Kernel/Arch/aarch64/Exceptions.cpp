@@ -1,128 +1,149 @@
 /*
- * Copyright (c) 2021, James Mintram <me@jamesrm.com>
+ * Copyright (c) 2022, Timon Kruiper <timonkruiper@gmail.com>
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <Kernel/Arch/Processor.h>
-#include <Kernel/Arch/aarch64/ASM_wrapper.h>
-#include <Kernel/Arch/aarch64/CPU.h>
+#include <Kernel/Arch/CPU.h>
+#include <Kernel/Arch/PageFault.h>
+#include <Kernel/Arch/TrapFrame.h>
+#include <Kernel/Arch/aarch64/InterruptManagement.h>
 #include <Kernel/Arch/aarch64/Registers.h>
-#include <Kernel/Library/Panic.h>
+#include <Kernel/KSyms.h>
+#include <Kernel/Library/StdLib.h>
+#include <Kernel/Tasks/Process.h>
+#include <Kernel/Tasks/Thread.h>
+#include <Kernel/Tasks/ThreadTracer.h>
 
 namespace Kernel {
 
-static void drop_el3_to_el2()
+extern "C" void syscall_handler(TrapFrame const*);
+
+static void dump_exception_syndrome_register(Aarch64::ESR_EL1 const& esr_el1)
 {
-    Aarch64::SCR_EL3 secure_configuration_register_el3 = {};
+    dbgln("Exception Syndrome: EC({:#b}) IL({:#b}) ISS({:#b}) ISS2({:#b}) / {:#x}", esr_el1.EC, esr_el1.IL, esr_el1.ISS, esr_el1.ISS2, bit_cast<u64>(esr_el1));
+    dbgln("    Class: {}", Aarch64::exception_class_to_string(esr_el1.EC));
 
-    secure_configuration_register_el3.ST = 1;  // Don't trap access to Counter-timer Physical Secure registers
-    secure_configuration_register_el3.RW = 1;  // Lower level to use Aarch64
-    secure_configuration_register_el3.NS = 1;  // Non-secure state
-    secure_configuration_register_el3.HCE = 1; // Enable Hypervisor instructions at all levels
-
-    Aarch64::SCR_EL3::write(secure_configuration_register_el3);
-
-    Aarch64::SPSR_EL3 saved_program_status_register_el3 = {};
-
-    // Mask (disable) all interrupts
-    saved_program_status_register_el3.A = 1;
-    saved_program_status_register_el3.I = 1;
-    saved_program_status_register_el3.F = 1;
-    saved_program_status_register_el3.D = 1;
-
-    // Indicate EL1 as exception origin mode (so we go back there)
-    saved_program_status_register_el3.M = Aarch64::SPSR_EL3::Mode::EL2h;
-
-    // Set the register
-    Aarch64::SPSR_EL3::write(saved_program_status_register_el3);
-
-    // This will jump into os_start() below
-    Aarch64::Asm::enter_el2_from_el3();
+    if (Aarch64::exception_class_is_data_abort(esr_el1.EC))
+        dbgln("    Data Fault Status Code: {}", Aarch64::data_fault_status_code_to_string(esr_el1.ISS));
+    if (Aarch64::exception_class_has_set_far(esr_el1.EC))
+        dbgln("    Faulting Virtual Address: {:#x}", Aarch64::FAR_EL1::read().virtual_address);
 }
 
-static void drop_el2_to_el1()
+void dump_registers(RegisterState const& regs)
 {
-    Aarch64::HCR_EL2 hypervisor_configuration_register_el2 = {};
-    hypervisor_configuration_register_el2.RW = 1; // EL1 to use 64-bit mode
-    Aarch64::HCR_EL2::write(hypervisor_configuration_register_el2);
+    auto esr_el1 = bit_cast<Aarch64::ESR_EL1>(regs.esr_el1);
+    dump_exception_syndrome_register(esr_el1);
 
-    Aarch64::SPSR_EL2 saved_program_status_register_el2 = {};
+    // Special registers
+    dbgln("Saved Program Status: (NZCV({:#b}) DAIF({:#b}) M({:#b})) / {:#x}", ((regs.spsr_el1 >> 28) & 0b1111), ((regs.spsr_el1 >> 6) & 0b1111), regs.spsr_el1 & 0b1111, regs.spsr_el1);
+    dbgln("Exception Link Register: {:#x}", regs.elr_el1);
+    dbgln("Stack Pointer (EL0): {:#x}", regs.sp_el0);
+    dbgln("Software Thread ID Register (EL0): {:#x}", regs.tpidr_el0);
 
-    // Mask (disable) all interrupts
-    saved_program_status_register_el2.A = 1;
-    saved_program_status_register_el2.I = 1;
-    saved_program_status_register_el2.F = 1;
-
-    // Indicate EL1 as exception origin mode (so we go back there)
-    saved_program_status_register_el2.M = Aarch64::SPSR_EL2::Mode::EL1h;
-
-    Aarch64::SPSR_EL2::write(saved_program_status_register_el2);
-    Aarch64::Asm::enter_el1_from_el2();
+    dbgln(" x0={:p}  x1={:p}  x2={:p}  x3={:p}  x4={:p}", regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4]);
+    dbgln(" x5={:p}  x6={:p}  x7={:p}  x8={:p}  x9={:p}", regs.x[5], regs.x[6], regs.x[7], regs.x[8], regs.x[9]);
+    dbgln("x10={:p} x11={:p} x12={:p} x13={:p} x14={:p}", regs.x[10], regs.x[11], regs.x[12], regs.x[13], regs.x[14]);
+    dbgln("x15={:p} x16={:p} x17={:p} x18={:p} x19={:p}", regs.x[15], regs.x[16], regs.x[17], regs.x[18], regs.x[19]);
+    dbgln("x20={:p} x21={:p} x22={:p} x23={:p} x24={:p}", regs.x[20], regs.x[21], regs.x[22], regs.x[23], regs.x[24]);
+    dbgln("x25={:p} x26={:p} x27={:p} x28={:p} x29={:p}", regs.x[25], regs.x[26], regs.x[27], regs.x[28], regs.x[29]);
+    dbgln("x30={:p}", regs.x[30]);
 }
 
-static void setup_el1()
+static ErrorOr<PageFault> page_fault_from_exception_syndrome_register(VirtualAddress fault_address, Aarch64::ESR_EL1 esr_el1, Aarch64::SPSR_EL1 spsr_el1)
 {
-    Aarch64::SCTLR_EL1 system_control_register_el1 = Aarch64::SCTLR_EL1::default_value();
+    PageFault fault { fault_address };
 
-    // FIXME: Enable memory access alignment check when userspace will not execute unaligned memory accesses anymore.
-    //        See: https://github.com/SerenityOS/serenity/issues/17516
-    system_control_register_el1.A = 0; // Disable memory access alignment check
-
-    Aarch64::SCTLR_EL1::write(system_control_register_el1);
-
-    Aarch64::CPACR_EL1 cpacr_el1 = {};
-    cpacr_el1.ZEN = 0;     // Trap SVE instructions at EL1 and EL0
-    cpacr_el1.FPEN = 0b11; // Don't trap Advanced SIMD and floating-point instructions
-    cpacr_el1.SMEN = 0;    // Trap SME instructions at EL1 and EL0
-    cpacr_el1.TTA = 0;     // Don't trap access to trace registers
-    Aarch64::CPACR_EL1::write(cpacr_el1);
-}
-
-void initialize_exceptions()
-{
-    auto base_exception_level = Aarch64::Asm::get_current_exception_level();
-
-    if (base_exception_level > Aarch64::Asm::ExceptionLevel::EL3) {
-        panic_without_mmu("Started in unknown EL (Greater than EL3)"sv);
-    } else if (base_exception_level < Aarch64::Asm::ExceptionLevel::EL1) {
-        panic_without_mmu("Started in unsupported EL (Less than EL1)"sv);
+    u8 data_fault_status_code = esr_el1.ISS & 0x3f;
+    if (data_fault_status_code >= 0b001100 && data_fault_status_code <= 0b001111) {
+        fault.set_type(PageFault::Type::ProtectionViolation);
+    } else if (data_fault_status_code >= 0b000100 && data_fault_status_code <= 0b000111) {
+        fault.set_type(PageFault::Type::PageNotPresent);
     } else {
-        if (base_exception_level == Aarch64::Asm::ExceptionLevel::EL1)
-            dbgln_without_mmu("Started in EL1"sv);
-        else if (base_exception_level == Aarch64::Asm::ExceptionLevel::EL2)
-            dbgln_without_mmu("Started in EL2"sv);
-        else if (base_exception_level == Aarch64::Asm::ExceptionLevel::EL3)
-            dbgln_without_mmu("Started in EL3"sv);
+        dbgln("Unknown DFSC: {}", Aarch64::data_fault_status_code_to_string(esr_el1.ISS));
+        return Error::from_errno(EFAULT);
     }
 
-    if (base_exception_level > Aarch64::Asm::ExceptionLevel::EL2) {
-        drop_el3_to_el2();
-        dbgln_without_mmu("Dropped to EL2"sv);
-    }
+    fault.set_access((esr_el1.ISS & (1 << 6)) == (1 << 6) ? PageFault::Access::Write : PageFault::Access::Read);
 
-    if (base_exception_level > Aarch64::Asm::ExceptionLevel::EL1) {
-        drop_el2_to_el1();
-        dbgln_without_mmu("Dropped to EL1"sv);
-    }
+    fault.set_mode(Aarch64::exception_class_is_data_or_instruction_abort_from_lower_exception_level(esr_el1.EC) ? ExecutionMode::User : ExecutionMode::Kernel);
+    fault.set_was_smap_disabled(spsr_el1.PAN == 0);
 
-    setup_el1();
-    dbgln_without_mmu("Set up EL1"sv);
+    if (Aarch64::exception_class_is_instruction_abort(esr_el1.EC))
+        fault.set_instruction_fetch(true);
+
+    return fault;
 }
 
-// NOTE: The normal PANIC macro cannot be used early in the boot process when the MMU is disabled,
-//       as it will access global variables, which will cause a crash since they aren't mapped yet.
-void panic_without_mmu(StringView message)
+extern "C" void exception_common(Kernel::TrapFrame* trap_frame);
+extern "C" void exception_common(Kernel::TrapFrame* trap_frame)
 {
-    (void)message;
-    // FIXME: Print out message to early boot console.
-    Processor::halt();
+    Processor::current().enter_trap(*trap_frame, false);
+
+    auto esr_el1 = bit_cast<Aarch64::ESR_EL1>(trap_frame->regs->esr_el1);
+    auto spsr_el1 = bit_cast<Aarch64::SPSR_EL1>(trap_frame->regs->spsr_el1);
+    auto fault_address = Aarch64::FAR_EL1::read().virtual_address;
+    if (Aarch64::exception_class_is_breakpoint_instruction(esr_el1.EC)) {
+        // When breakpoint instruction exception is triggered, the pc is set to the address of the
+        // breakpoint instruction, so we need to increase the pc past the breakpoint instruction to
+        // stay consistent with the user‑mode debugger’s behavior.
+        trap_frame->regs->set_ip(trap_frame->regs->ip() + 4);
+    }
+
+    // Only enable interrupts if they were enabled when the exception happened
+    // (spsr_el1.I specifiers an interrupt mask, so it's 0 if interrupts were enabled).
+    if (spsr_el1.I == 0)
+        Processor::enable_interrupts();
+
+    if (Aarch64::exception_class_is_data_abort(esr_el1.EC) || Aarch64::exception_class_is_instruction_abort(esr_el1.EC)) {
+        auto page_fault_or_error = page_fault_from_exception_syndrome_register(VirtualAddress(fault_address), esr_el1, spsr_el1);
+        if (page_fault_or_error.is_error()) {
+            handle_crash(*trap_frame->regs, "Unknown page fault", SIGSEGV, false);
+        } else {
+            auto page_fault = page_fault_or_error.release_value();
+            page_fault.handle(*trap_frame->regs);
+        }
+    } else if (Aarch64::exception_class_is_svc_instruction_execution(esr_el1.EC)) {
+        syscall_handler(trap_frame);
+    } else if (Aarch64::exception_class_is_breakpoint_instruction(esr_el1.EC) || Aarch64::exception_class_is_software_step(esr_el1.EC)) {
+        if (trap_frame->regs->previous_mode() == ExecutionMode::User) {
+            auto* current_thread = Thread::current();
+            auto& current_process = current_thread->process();
+
+            if (Aarch64::exception_class_is_software_step(esr_el1.EC)) {
+                // Clear the software step bit in the MDSCR_EL1 register to disable software step.
+                read_debug_registers_into(current_thread->debug_register_state());
+                current_thread->debug_register_state().mdscr_el1 &= ~Aarch64::MDSCR_EL1_SS_FLAG;
+                write_debug_registers_from(current_thread->debug_register_state());
+            }
+
+            if (auto* tracer = current_process.tracer()) {
+                tracer->set_regs(*trap_frame->regs);
+            }
+
+            current_thread->send_urgent_signal_to_self(SIGTRAP);
+        } else {
+            if (Aarch64::exception_class_is_breakpoint_instruction(esr_el1.EC))
+                handle_crash(*trap_frame->regs, "Unexpected breakpoint instruction exception", SIGTRAP, false);
+            if (Aarch64::exception_class_is_software_step(esr_el1.EC))
+                handle_crash(*trap_frame->regs, "Unexpected software step exception", SIGTRAP, false);
+        }
+    } else {
+        handle_crash(*trap_frame->regs, "Unexpected exception", SIGSEGV, false);
+    }
+
+    Processor::disable_interrupts();
+    Processor::current().exit_trap(*trap_frame);
 }
 
-void dbgln_without_mmu(StringView message)
+extern "C" void handle_interrupt(TrapFrame&);
+extern "C" void handle_interrupt(TrapFrame& trap_frame)
 {
-    (void)message;
-    // FIXME: Print out message to early boot console.
+    Processor::current().enter_trap(trap_frame, true);
+
+    InterruptManagement::the().handle_interrupt();
+
+    Processor::current().exit_trap(trap_frame);
 }
 
 }

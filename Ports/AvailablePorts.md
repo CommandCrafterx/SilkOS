@@ -201,7 +201,6 @@ This list is also available at [ports.serenityos.net](https://ports.serenityos.n
 | [`llvm`](llvm/)                                 | LLVM                                                          | da16195               | https://llvm.org/                                                    |
 | [`lolcat`](lolcat/)                             | lolcat                                                        | 1212a9c               | https://github.com/jaseg/lolcat/                                     |
 | [`lowdown`](lowdown/)                           | lowdown                                                       | 3.2.1                 | https://kristaps.bsd.lv/lowdown/                                     |
-| [`LPeg`](LPeg/)                                 | LPeg                                                          | 1.1.0-2               | https://www.inf.puc-rio.br/~roberto/lpeg/                            |
 | [`lrzip`](lrzip/)                               | lrzip                                                         | 0.651                 | https://github.com/ckolivas/lrzip                                    |
 | [`lua`](lua/)                                   | Lua                                                           | 5.5.1                 | https://www.lua.org/                                                 |
 | [`luajit`](luajit/)                             | LuaJIT                                                        | 18b087c               | https://luajit.org/luajit.html                                       |
@@ -236,7 +235,7 @@ This list is also available at [ports.serenityos.net](https://ports.serenityos.n
 | [`ncdu`](ncdu/)                                 | Ncdu                                                          | 1.22                  | https://dev.yorhel.nl/ncdu                                           |
 | [`ncurses`](ncurses/)                           | ncurses                                                       | 6.6                   | https://invisible-island.net/ncurses/announce.html                   |
 | [`neofetch`](neofetch/)                         | neofetch                                                      | 7.1.0                 | https://github.com/dylanaraps/neofetch                               |
-| [`neovim`](neovim/)                             | neovim                                                        | 0.12.6                | https://neovim.io/                                                   |
+| [`neovim`](neovim/)                             | neovim                                                        | 0.13.0                | https://neovim.io/                                                   |
 | [`nesalizer`](nesalizer/)                       | Nesalizer                                                     | 5bb0458               | https://github.com/ulfalizer/nesalizer                               |
 | [`nethack`](nethack/)                           | nethack                                                       | 5.0.0                 | https://www.nethack.org/                                             |
 | [`ninja`](ninja/)                               | Ninja                                                         | 1.13.2                | https://ninja-build.org/                                             |
@@ -345,6 +344,7 @@ This list is also available at [ports.serenityos.net](https://ports.serenityos.n
 | [`tree`](tree/)                                 | tree                                                          | 2.3.2                 | https://github.com/Old-Man-Programmer/tree                           |
 | [`tree-sitter`](tree-sitter/)                   | tree-sitter                                                   | 0.27.2                | https://tree-sitter.github.io/                                       |
 | [`tree-sitter-c`](tree-sitter-c/)               | C grammar for tree-sitter                                     | 0.24.2                | https://github.com/tree-sitter/tree-sitter-c                         |
+| [`tree-sitter-diff`](tree-sitter-diff/)         | A tree-sitter grammar for `diff` output                       | 0.2.0                 | https://github.com/tree-sitter-grammars/tree-sitter-diff             |
 | [`tree-sitter-lua`](tree-sitter-lua/)           | Lua grammar for tree-sitter                                   | 0.5.0                 | https://github.com/tree-sitter-grammars/tree-sitter-lua              |
 | [`tree-sitter-markdown`](tree-sitter-markdown/) | Markdown grammar tree-sitter                                  | 0.5.4                 | https://github.com/tree-sitter-grammars/tree-sitter-markdown         |
 | [`tree-sitter-query`](tree-sitter-query/)       | TS query grammar for tree-sitter                              | 0.8.0                 | https://github.com/tree-sitter-grammars/tree-sitter-query            |

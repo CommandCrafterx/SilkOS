@@ -8,7 +8,6 @@
 #include <AK/Format.h>
 #include <AK/Vector.h>
 
-#include <Kernel/Arch/Interrupts.h>
 #include <Kernel/Arch/MemoryFences.h>
 #include <Kernel/Arch/Processor.h>
 #include <Kernel/Arch/TrapFrame.h>
@@ -72,8 +71,6 @@ void ProcessorBase::initialize(u32)
     Aarch64::Asm::set_pan();
 
     Aarch64::Asm::load_el1_vector_table(+vector_table_el1);
-
-    initialize_interrupts();
 }
 
 [[noreturn]] void ProcessorBase::halt()
