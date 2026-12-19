@@ -8,17 +8,9 @@
 #include <AK/RefPtr.h>
 #include <AK/Types.h>
 
-#include <Kernel/Arch/Interrupts.h>
 #include <Kernel/Arch/x86_64/InterruptManagement.h>
-#include <Kernel/Arch/x86_64/Interrupts/PIC.h>
-#include <Kernel/Arch/x86_64/Interrupts/PICSpuriousInterruptHandler.h>
-#include <Kernel/Interrupts/GenericInterruptHandler.h>
-#include <Kernel/Interrupts/IRQHandler.h>
-#include <Kernel/Interrupts/SharedIRQHandler.h>
-#include <Kernel/Interrupts/UnhandledInterruptHandler.h>
 #include <Kernel/Library/Panic.h>
 #include <Kernel/Sections.h>
-#include <Kernel/Security/Random.h>
 #include <Kernel/Tasks/PerformanceManager.h>
 #include <Kernel/Tasks/Process.h>
 #include <Kernel/Tasks/Scheduler.h>
@@ -34,30 +26,10 @@
 #include <Kernel/Arch/x86_64/ISRStubs.h>
 #include <Kernel/Arch/x86_64/MSR.h>
 
-extern FlatPtr start_of_unmap_after_init;
-extern FlatPtr end_of_unmap_after_init;
-extern FlatPtr start_of_ro_after_init;
-extern FlatPtr end_of_ro_after_init;
-extern FlatPtr start_of_kernel_ksyms;
-extern FlatPtr end_of_kernel_ksyms;
-
 namespace Kernel {
 
 READONLY_AFTER_INIT static DescriptorTablePointer s_idtr;
 READONLY_AFTER_INIT static IDTEntry s_idt[256];
-
-// This spinlock is used to reserve IRQs that can be later used by interrupt mechanism such as MSIx
-static Spinlock<LockRank::None> s_interrupt_handler_lock {};
-
-// FIXME: There is a possible race here on SMP systems. When we modify/set the interrupt handler for a specific interrupt,
-//        that change isn't immediately visible for other cores, so if that interrupt happens on another core before this
-//        change is visible, it will call the incorrect handler. Maybe some lock for each handler would be enough.
-//        But we shouldn't use a lock for CPU-local interrupts. Otherwise, that CPU-local interrupt can only happen on one
-//        core at a time. So we might need a different solution for those or possibly altogether.
-static GenericInterruptHandler* s_interrupt_handler[GENERIC_INTERRUPT_HANDLERS_COUNT];
-static GenericInterruptHandler* s_disabled_interrupt_handler[2];
-
-static EntropySource s_entropy_source_interrupts { EntropySource::Static::Interrupts };
 
 // clang-format off
 
@@ -132,7 +104,7 @@ void dump_registers(RegisterState const& regs)
 {
     u64 rsp;
 
-    if (!(regs.cs & 3))
+    if (regs.previous_mode() == ExecutionMode::Kernel)
         rsp = regs.rsp;
     else
         rsp = regs.userspace_rsp;
@@ -191,9 +163,8 @@ void page_fault_handler(TrapFrame* trap)
 
     // NOTE: Once we've extracted the faulting address from CR2, we can re-enable interrupts.
     //       However, we only do this *if* they were enabled when the page fault occurred.
-    if (regs.flags() & 0x200) {
+    if (regs.were_interrupts_enabled())
         sti();
-    }
 
     if constexpr (PAGE_FAULT_DEBUG) {
         u32 fault_page_directory = read_cr3();
@@ -226,9 +197,9 @@ void debug_handler(TrapFrame* trap)
     auto& regs = *trap->regs;
     auto current_thread = Thread::current();
     auto& process = current_thread->process();
-    if ((regs.cs & 3) == 0) {
-        PANIC("Debug exception in ring 0");
-    }
+    if (regs.previous_mode() == ExecutionMode::Kernel)
+        PANIC("Debug exception in kernel");
+
     constexpr u8 REASON_SINGLESTEP = 14;
     auto debug_status = read_dr6();
     auto should_trap_mask = (1 << REASON_SINGLESTEP) | 0b1111;
@@ -248,9 +219,12 @@ void breakpoint_handler(TrapFrame* trap)
     auto& regs = *trap->regs;
     auto current_thread = Thread::current();
     auto& process = current_thread->process();
-    if ((regs.cs & 3) == 0) {
-        PANIC("Breakpoint trap in ring 0");
-    }
+    if (regs.previous_mode() == ExecutionMode::Kernel)
+        PANIC("Breakpoint trap in kernel");
+
+    VERIFY(regs.were_interrupts_enabled());
+    sti();
+
     if (auto tracer = process.tracer()) {
         tracer->set_regs(regs);
     }
@@ -303,27 +277,7 @@ void handle_interrupt(TrapFrame* trap)
     clac();
     auto& regs = *trap->regs;
 
-    GenericInterruptHandler* handler = nullptr;
-    // Note: we declare interrupt service routine offset 0x20 to 0x2f as
-    // reserved for when the PIC is disabled, so we can still route spurious
-    // IRQs to a different interrupt handlers at different location.
-    if (regs.isr_number >= pic_disabled_vector_base && regs.isr_number <= pic_disabled_vector_end) {
-        InterruptNumber irq = (InterruptNumber)(regs.isr_number - pic_disabled_vector_base);
-        if (irq == 7) {
-            handler = s_disabled_interrupt_handler[0];
-        } else if (irq == 15) {
-            handler = s_disabled_interrupt_handler[1];
-        }
-    } else {
-        VERIFY(regs.isr_number >= IRQ_VECTOR_BASE && regs.isr_number <= (IRQ_VECTOR_BASE + GENERIC_INTERRUPT_HANDLERS_COUNT));
-        InterruptNumber irq = (InterruptNumber)(regs.isr_number - IRQ_VECTOR_BASE);
-        s_entropy_source_interrupts.add_random_event(irq);
-        handler = s_interrupt_handler[irq.value()];
-    }
-    VERIFY(handler);
-    handler->increment_call_count();
-    handler->handle_interrupt();
-    handler->eoi();
+    InterruptManagement::the().handle_interrupt(regs.isr_number);
 }
 
 DescriptorTablePointer const& get_idtr()
@@ -336,147 +290,6 @@ static void unimp_trap()
     PANIC("Unhandled IRQ");
 }
 
-GenericInterruptHandler& get_interrupt_handler(InterruptNumber interrupt_number)
-{
-    auto*& handler_slot = s_interrupt_handler[interrupt_number.value()];
-    VERIFY(handler_slot != nullptr);
-    return *handler_slot;
-}
-
-static void revert_to_unused_handler(InterruptNumber interrupt_number)
-{
-    auto handler = new UnhandledInterruptHandler(interrupt_number);
-    handler->register_interrupt_handler();
-}
-
-static bool is_unused_handler(GenericInterruptHandler* handler_slot)
-{
-    return (handler_slot->type() == HandlerType::UnhandledInterruptHandler) && !handler_slot->reserved();
-}
-
-// Sets the reserved flag on `number_of_irqs` if it finds unused interrupt handler on
-// a contiguous range.
-ErrorOr<InterruptNumber> reserve_interrupt_handlers(size_t number_of_irqs)
-{
-    bool found_range = false;
-    InterruptNumber first_irq = 0;
-    SpinlockLocker locker(s_interrupt_handler_lock);
-    for (int start_irq = 0; start_irq < GENERIC_INTERRUPT_HANDLERS_COUNT; start_irq++) {
-        auto*& handler_slot = s_interrupt_handler[start_irq];
-        VERIFY(handler_slot != nullptr);
-
-        if (!is_unused_handler(handler_slot))
-            continue;
-
-        found_range = true;
-        for (size_t off = 1; off < number_of_irqs; off++) {
-            auto*& handler = s_interrupt_handler[start_irq + off];
-            VERIFY(handler_slot != nullptr);
-
-            if (!is_unused_handler(handler)) {
-                found_range = false;
-                break;
-            }
-        }
-
-        if (found_range == true) {
-            first_irq = start_irq;
-            break;
-        }
-    }
-
-    if (!found_range)
-        return Error::from_errno(EAGAIN);
-
-    for (auto irq = first_irq; irq < number_of_irqs; irq++) {
-        auto*& handler_slot = s_interrupt_handler[irq.value()];
-        handler_slot->set_reserved();
-    }
-
-    return first_irq;
-}
-
-void register_disabled_interrupt_handler(InterruptNumber number, GenericInterruptHandler& handler)
-{
-    if (number == 15) {
-        s_disabled_interrupt_handler[0] = &handler;
-        return;
-    } else if (number == 7) {
-        s_disabled_interrupt_handler[1] = &handler;
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void register_generic_interrupt_handler(InterruptNumber interrupt_number, GenericInterruptHandler& handler)
-{
-    VERIFY(interrupt_number < GENERIC_INTERRUPT_HANDLERS_COUNT);
-    auto*& handler_slot = s_interrupt_handler[interrupt_number.value()];
-    if (handler_slot == nullptr) {
-        handler_slot = &handler;
-        return;
-    }
-    if (handler_slot->type() == HandlerType::UnhandledInterruptHandler) {
-        auto* unhandled_handler = static_cast<UnhandledInterruptHandler*>(handler_slot);
-        unhandled_handler->unregister_interrupt_handler();
-        delete unhandled_handler;
-        handler_slot = &handler;
-        return;
-    }
-    if (handler_slot->is_shared_handler()) {
-        VERIFY(handler_slot->type() == HandlerType::SharedIRQHandler);
-        static_cast<SharedIRQHandler*>(handler_slot)->register_handler(handler);
-        return;
-    }
-    if (!handler_slot->is_shared_handler()) {
-        if (handler_slot->type() == HandlerType::SpuriousInterruptHandler) {
-            auto controller = InterruptManagement::the().get_responsible_irq_controller(interrupt_number);
-
-            // Only PICs should ever have spurious interrupts that are shared with real interrupts.
-            VERIFY(controller->type() == IRQControllerType::i8259);
-            static_cast<PICSpuriousInterruptHandler*>(handler_slot)->register_handler(handler);
-
-            return;
-        }
-
-        VERIFY(handler_slot->type() == HandlerType::IRQHandler);
-        auto& previous_handler = *handler_slot;
-
-        auto* shared_handler = SharedIRQHandler::initialize(interrupt_number, previous_handler, handler);
-        handler_slot = shared_handler;
-        VERIFY(handler_slot->type() == HandlerType::SharedIRQHandler);
-
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void unregister_generic_interrupt_handler(InterruptNumber interrupt_number, GenericInterruptHandler& handler)
-{
-    auto*& handler_slot = s_interrupt_handler[interrupt_number.value()];
-    VERIFY(handler_slot != nullptr);
-    if (handler_slot->type() == HandlerType::UnhandledInterruptHandler)
-        return;
-    if (handler_slot->is_shared_handler()) {
-        VERIFY(handler_slot->type() == HandlerType::SharedIRQHandler);
-        auto* shared_handler = static_cast<SharedIRQHandler*>(handler_slot);
-        shared_handler->unregister_handler(handler);
-        if (!shared_handler->sharing_devices_count()) {
-            handler_slot = nullptr;
-            revert_to_unused_handler(interrupt_number);
-        }
-        return;
-    }
-    if (!handler_slot->is_shared_handler()) {
-        VERIFY(handler_slot->type() == HandlerType::IRQHandler);
-        static_cast<IRQHandler*>(handler_slot)->set_shared_with_others(false);
-        handler_slot = nullptr;
-        revert_to_unused_handler(interrupt_number);
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 UNMAP_AFTER_INIT void register_interrupt_handler(InterruptNumber index, void (*handler)())
 {
     s_idt[index.value()] = IDTEntry((FlatPtr)handler, GDT_SELECTOR_CODE0, IDTEntryType::InterruptGate32, 0);
@@ -484,21 +297,21 @@ UNMAP_AFTER_INIT void register_interrupt_handler(InterruptNumber index, void (*h
 
 UNMAP_AFTER_INIT void register_user_callable_interrupt_handler(InterruptNumber index, void (*handler)())
 {
-    s_idt[index.value()] = IDTEntry((FlatPtr)handler, GDT_SELECTOR_CODE0, IDTEntryType::TrapGate32, 3);
+    s_idt[index.value()] = IDTEntry((FlatPtr)handler, GDT_SELECTOR_CODE0, IDTEntryType::InterruptGate32, 3);
 }
 
-UNMAP_AFTER_INIT void flush_idt()
+UNMAP_AFTER_INIT void flush_interrupt_descriptor_table()
 {
     asm("lidt %0" ::"m"(s_idtr));
 }
 
-UNMAP_AFTER_INIT void initialize_interrupts()
+UNMAP_AFTER_INIT void initialize_interrupt_descriptor_table()
 {
     s_idtr.address = s_idt;
     s_idtr.limit = 256 * sizeof(IDTEntry) - 1;
 
     register_interrupt_handler(0x00, divide_error_asm_entry);
-    register_user_callable_interrupt_handler(0x01, debug_asm_entry);
+    register_interrupt_handler(0x01, debug_asm_entry);
     register_interrupt_handler(0x02, _exception2);
     register_user_callable_interrupt_handler(0x03, breakpoint_asm_entry);
     register_interrupt_handler(0x04, _exception4);
@@ -518,7 +331,6 @@ UNMAP_AFTER_INIT void initialize_interrupts()
     for (u8 i = 0x11; i < 0x20; i++)
         register_interrupt_handler(i, unimp_trap);
 
-    dbgln("Initializing unhandled interrupt handlers");
     register_interrupt_handler(0x20, interrupt_32_asm_entry);
     register_interrupt_handler(0x21, interrupt_33_asm_entry);
     register_interrupt_handler(0x22, interrupt_34_asm_entry);
@@ -744,12 +556,7 @@ UNMAP_AFTER_INIT void initialize_interrupts()
     register_interrupt_handler(0xfe, interrupt_254_asm_entry);
     register_interrupt_handler(0xff, interrupt_255_asm_entry);
 
-    for (u8 i = 0; i < GENERIC_INTERRUPT_HANDLERS_COUNT; ++i) {
-        auto* handler = new UnhandledInterruptHandler(i);
-        handler->register_interrupt_handler();
-    }
-
-    flush_idt();
+    flush_interrupt_descriptor_table();
 }
 
 }

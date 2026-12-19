@@ -25,6 +25,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -128,12 +129,14 @@ ErrorOr<void> munmap(void* address, size_t);
 ErrorOr<int> anon_create(size_t size, int options);
 ErrorOr<int> open(StringView path, int options, mode_t mode = 0);
 ErrorOr<int> openat(int fd, StringView path, int options, mode_t mode = 0);
+ErrorOr<DIR*> fdopendir(int fd);
 ErrorOr<void> close(int fd);
 ErrorOr<void> truncate(StringView path, off_t length);
 ErrorOr<void> ftruncate(int fd, off_t length);
 ErrorOr<void> fsync(int fd);
 ErrorOr<struct stat> stat(StringView path);
 ErrorOr<struct stat> lstat(StringView path);
+ErrorOr<struct statvfs> statvfs(StringView path);
 ErrorOr<ssize_t> read(int fd, Bytes buffer);
 ErrorOr<ssize_t> pread(int fd, Bytes buffer, off_t offset);
 ErrorOr<ssize_t> write(int fd, ReadonlyBytes buffer);

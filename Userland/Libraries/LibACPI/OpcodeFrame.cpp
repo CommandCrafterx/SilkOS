@@ -71,6 +71,11 @@ constexpr static auto MUTEX_OPERANDS = to_array({
     OperandType::End,
 });
 
+constexpr static auto EVENT_OPERANDS = to_array({
+    OperandType::NameString,
+    OperandType::End,
+});
+
 constexpr static auto OP_REGION_OPERANDS = to_array({
     OperandType::NameString,
     OperandType::ByteData,
@@ -112,6 +117,12 @@ constexpr static auto POWER_RESOURCE_OPERANDS = to_array({
     OperandType::End,
 });
 
+constexpr static auto THERMAL_ZONE_OPERANDS = to_array({
+    OperandType::PackageLength,
+    OperandType::NameString,
+    OperandType::End,
+});
+
 constexpr static auto INDEX_FIELD_OPERANDS = to_array({
     OperandType::MarkAsCount,
     OperandType::PackageLength,
@@ -141,9 +152,21 @@ constexpr static auto UNARY_OPERANDS = to_array({
     OperandType::End,
 });
 
+constexpr static auto COND_REF_OF_OPERANDS = to_array({
+    OperandType::OptionalSuperName,
+    OperandType::Target,
+    OperandType::End,
+});
+
 constexpr static auto STORE_OPERANDS = to_array({
     OperandType::TermArg,
     OperandType::SuperName,
+    OperandType::End,
+});
+
+constexpr static auto TO_INTEGER_OPERANDS = to_array({
+    OperandType::TermArg,
+    OperandType::Target,
     OperandType::End,
 });
 
@@ -193,6 +216,8 @@ static ErrorOr<ReadonlySpan<OperandType>> get_opcode_operand_template(Opcode opc
         return METHOD_OPERANDS.span();
     case Opcode::MutexOp:
         return MUTEX_OPERANDS.span();
+    case Opcode::EventOp:
+        return EVENT_OPERANDS.span();
     case Opcode::OpRegionOp:
         return OP_REGION_OPERANDS.span();
     case Opcode::FieldOp:
@@ -203,6 +228,8 @@ static ErrorOr<ReadonlySpan<OperandType>> get_opcode_operand_template(Opcode opc
         return PROCESSOR_OPERANDS.span();
     case Opcode::PowerResOp:
         return POWER_RESOURCE_OPERANDS.span();
+    case Opcode::ThermalZoneOp:
+        return THERMAL_ZONE_OPERANDS.span();
     case Opcode::IndexFieldOp:
         return INDEX_FIELD_OPERANDS.span();
 
@@ -228,8 +255,14 @@ static ErrorOr<ReadonlySpan<OperandType>> get_opcode_operand_template(Opcode opc
     case Opcode::LNotOp:
         return UNARY_OPERANDS.span();
 
+    case Opcode::CondRefOfOp:
+        return COND_REF_OF_OPERANDS.span();
+
     case Opcode::StoreOp:
         return STORE_OPERANDS.span();
+
+    case Opcode::ToIntegerOp:
+        return TO_INTEGER_OPERANDS.span();
 
     case Opcode::IfOp:
         return IF_OPERANDS.span();
@@ -303,6 +336,7 @@ bool OpcodeFrame::filter_opcode_for_next_operand(Opcode opcode)
     case OperandType::PackageElement:
         return package_element_filter(opcode);
     case OperandType::SuperName:
+    case OperandType::OptionalSuperName:
         return super_name_filter(opcode);
     case OperandType::Target:
         return target_filter(opcode);

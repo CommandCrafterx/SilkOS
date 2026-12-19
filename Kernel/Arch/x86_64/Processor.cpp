@@ -22,12 +22,12 @@
 #include <Kernel/Tasks/Scheduler.h>
 #include <Kernel/Tasks/Thread.h>
 
-#include <Kernel/Arch/Interrupts.h>
 #include <Kernel/Arch/MemoryFences.h>
 #include <Kernel/Arch/Processor.h>
 #include <Kernel/Arch/SafeMem.h>
 #include <Kernel/Arch/TrapFrame.h>
 #include <Kernel/Arch/x86_64/CPUID.h>
+#include <Kernel/Arch/x86_64/Interrupts.h>
 #include <Kernel/Arch/x86_64/MSR.h>
 #include <Kernel/Arch/x86_64/ProcessorInfo.h>
 #include <Kernel/Library/ScopedCritical.h>
@@ -674,9 +674,9 @@ UNMAP_AFTER_INIT void ProcessorBase::initialize(u32 cpu)
         dmesgln("CPU[{}]: Doesn't support CLFUSH, Processor::flush_data_cache() won't work", current_id());
 
     if (cpu == 0)
-        initialize_interrupts();
+        initialize_interrupt_descriptor_table();
     else
-        flush_idt();
+        flush_interrupt_descriptor_table();
 
     if (cpu == 0) {
         VERIFY((FlatPtr(&s_clean_fpu_state) & 0xF) == 0);

@@ -24,15 +24,10 @@ ErrorOr<ByteBuffer> make_read_packet(ByteBuffer const& handle, u32 request_id, u
     TRY(inner.write_value<NetworkOrdered<u32>>(length));
 
     auto payload = TRY(inner.read_until_eof());
-
-    AllocatingMemoryStream packet;
-    TRY(packet.write_value<NetworkOrdered<u32>>(payload.size()));
-    TRY(packet.write_until_depleted(payload));
-
-    return TRY(packet.read_until_eof());
+    return make_packet_from_payload(payload);
 }
 
-ErrorOr<void> run_read_test(StringView path, u64 offset, u64 size, bool expect_eof = false)
+ErrorOr<void> run_read_test(StringView path, u64 offset, u64 size, bool expect_eof = false, bool expect_error = false)
 {
     Optional<ByteBuffer> handle;
     u32 request_id = get_random<u32>();
@@ -45,6 +40,10 @@ ErrorOr<void> run_read_test(StringView path, u64 offset, u64 size, bool expect_e
 
             handle = TRY(SSH::decode_string(stream));
             return {};
+        }
+
+        if (expect_error) {
+            return check_status_message(message, SSH::SFTP::FXStatus::FAILURE, request_id);
         }
 
         if (expect_eof) {
@@ -116,4 +115,35 @@ TEST_CASE(read_zero_length)
 {
     auto file = TRY_OR_FAIL(FileSystem::TempFile::create_temp_file());
     TRY_OR_FAIL(run_read_test(file->path(), 0, 0));
+}
+
+TEST_CASE(report_failure)
+{
+    auto server = make_initialized_server([](Message message) -> ErrorOr<void> {
+        return check_status_message(message, SSH::SFTP::FXStatus::NO_SUCH_FILE);
+    });
+
+    auto open_packet = TRY_OR_FAIL(make_open_packet("/tmp/i_do_not_exist"sv, 42));
+    TRY_OR_FAIL(server_process_data(server, open_packet));
+
+    auto file = TRY_OR_FAIL(FileSystem::TempFile::create_temp_file());
+    TRY_OR_FAIL(run_read_test(file->path(), -1, -1, false, true));
+}
+
+TEST_CASE(pflags)
+{
+    auto server = make_initialized_server([](Message message) -> ErrorOr<void> {
+        return check_status_message(message, SSH::SFTP::FXStatus::FAILURE);
+    });
+
+    auto file = TRY_OR_FAIL(FileSystem::TempFile::create_temp_file());
+
+    // All pflags at once.
+    auto open_packet = TRY_OR_FAIL(make_open_packet(file->path(), 42, 0b111111));
+    // This includes both O_CREAT | O_EXCL, as the file already exists this should fail.
+    TRY_OR_FAIL(server_process_data(server, open_packet));
+
+    // Invalid pflags.
+    open_packet = TRY_OR_FAIL(make_open_packet(file->path(), 42, 0b1111111));
+    EXPECT(server_process_data(server, open_packet).is_error());
 }

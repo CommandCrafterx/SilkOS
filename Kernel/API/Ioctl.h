@@ -24,17 +24,8 @@ struct GraphicsConnectorProperties {
 
 struct GraphicsHeadModeSetting {
     int horizontal_stride;
-    int pixel_clock_in_khz;
     int horizontal_active;
-    int horizontal_front_porch_pixels;
-    int horizontal_sync_time_pixels;
-    int horizontal_blank_pixels;
     int vertical_active;
-    int vertical_front_porch_lines;
-    int vertical_sync_time_lines;
-    int vertical_blank_lines;
-    int horizontal_offset;
-    int vertical_offset;
 };
 
 struct GraphicsHeadEDID {
@@ -76,6 +67,7 @@ enum ConsoleModes {
 #endif
 
 enum IOCtlNumber {
+    // Common ioctl numbers that are also present on other operating systems
     TIOCGPGRP,
     TIOCSPGRP,
     TCGETS,
@@ -89,23 +81,6 @@ enum IOCtlNumber {
     TIOCNOTTY,
     TIOCSWINSZ,
     TIOCGPTN,
-    GRAPHICS_IOCTL_GET_PROPERTIES,
-    GRAPHICS_IOCTL_SET_HEAD_VERTICAL_OFFSET_BUFFER,
-    GRAPHICS_IOCTL_GET_HEAD_VERTICAL_OFFSET_BUFFER,
-    GRAPHICS_IOCTL_FLUSH_HEAD_BUFFERS,
-    GRAPHICS_IOCTL_FLUSH_HEAD,
-    GRAPHICS_IOCTL_SET_HEAD_MODE_SETTING,
-    GRAPHICS_IOCTL_GET_HEAD_MODE_SETTING,
-    GRAPHICS_IOCTL_SET_SAFE_HEAD_MODE_SETTING,
-    GRAPHICS_IOCTL_SET_RESPONSIBLE,
-    GRAPHICS_IOCTL_UNSET_RESPONSIBLE,
-    KEYBOARD_IOCTL_GET_NUM_LOCK,
-    KEYBOARD_IOCTL_SET_NUM_LOCK,
-    KEYBOARD_IOCTL_GET_CAPS_LOCK,
-    KEYBOARD_IOCTL_SET_CAPS_LOCK,
-    MOUNT_IOCTL_SET_MOUNT_SPECIFIC_FLAG,
-    MOUNT_IOCTL_DELETE_MOUNT_SPECIFIC_FLAG,
-    UNSHARE_IOCTL_ATTACH_ROOT_FILESYSTEM_AT_FD,
     SIOCATMARK,
     SIOCSIFADDR,
     SIOCGIFADDR,
@@ -122,11 +97,29 @@ enum IOCtlNumber {
     SIOCDELRT,
     SIOCSARP,
     SIOCDARP,
-    FIBMAP,
     FIONBIO,
     FIONREAD,
     FIOCLEX,
     FIONCLEX,
+
+    // Custom SerenityOS ioctl numbers and non-standard ones
+    GRAPHICS_IOCTL_GET_PROPERTIES = 0x40000000,
+    GRAPHICS_IOCTL_SET_HEAD_VERTICAL_OFFSET_BUFFER,
+    GRAPHICS_IOCTL_GET_HEAD_VERTICAL_OFFSET_BUFFER,
+    GRAPHICS_IOCTL_FLUSH_HEAD_BUFFERS,
+    GRAPHICS_IOCTL_FLUSH_HEAD,
+    GRAPHICS_IOCTL_SET_HEAD_MODE_SETTING,
+    GRAPHICS_IOCTL_GET_HEAD_MODE_SETTING,
+    GRAPHICS_IOCTL_SET_SAFE_HEAD_MODE_SETTING,
+    GRAPHICS_IOCTL_SET_RESPONSIBLE,
+    GRAPHICS_IOCTL_UNSET_RESPONSIBLE,
+    KEYBOARD_IOCTL_GET_NUM_LOCK,
+    KEYBOARD_IOCTL_SET_NUM_LOCK,
+    KEYBOARD_IOCTL_GET_CAPS_LOCK,
+    KEYBOARD_IOCTL_SET_CAPS_LOCK,
+    MOUNT_IOCTL_SET_MOUNT_SPECIFIC_FLAG,
+    MOUNT_IOCTL_DELETE_MOUNT_SPECIFIC_FLAG,
+    UNSHARE_IOCTL_ATTACH_ROOT_FILESYSTEM_AT_FD,
     KCOV_SETBUFSIZE,
     KCOV_ENABLE,
     KCOV_DISABLE,
@@ -145,6 +138,7 @@ enum IOCtlNumber {
     V3D_ALLOCATE_BUFFER,
     V3D_FREE_BUFFER,
     V3D_SUBMIT_JOB,
+    FIBMAP,
 };
 
 #define TIOCGPGRP TIOCGPGRP

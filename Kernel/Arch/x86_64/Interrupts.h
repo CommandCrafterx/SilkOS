@@ -17,6 +17,8 @@ namespace Kernel {
 
 class GenericInterruptHandler;
 
+void initialize_interrupt_descriptor_table();
+
 extern "C" void interrupt_common_asm_entry();
 
 #define INTERRUPT_HANDLER_PUSH_PADDING "pushw $0\npushw $0\n"
@@ -38,6 +40,5 @@ extern "C" void interrupt_common_asm_entry();
 
 void register_interrupt_handler(InterruptNumber number, void (*handler)());
 void register_user_callable_interrupt_handler(InterruptNumber number, void (*handler)());
-void register_disabled_interrupt_handler(InterruptNumber number, GenericInterruptHandler& handler);
 
 }

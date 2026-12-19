@@ -614,6 +614,14 @@ ErrorOr<int> openat(int fd, StringView path, int options, mode_t mode)
 #endif
 }
 
+ErrorOr<DIR*> fdopendir(int fd)
+{
+    auto dir = ::fdopendir(fd);
+    if (!dir)
+        return Error::from_syscall("fdopendir"sv, -errno);
+    return dir;
+}
+
 ErrorOr<void> close(int fd)
 {
     if (::close(fd) < 0)
@@ -678,6 +686,24 @@ ErrorOr<struct stat> lstat(StringView path)
     ByteString path_string = path;
     if (::lstat(path_string.characters(), &st) < 0)
         return Error::from_syscall("lstat"sv, -errno);
+    return st;
+#endif
+}
+
+ErrorOr<struct statvfs> statvfs(StringView path)
+{
+    if (!path.characters_without_null_termination())
+        return Error::from_syscall("statvfs"sv, -EFAULT);
+
+    struct statvfs st = {};
+#ifdef AK_OS_SERENITY
+    Syscall::SC_statvfs_params params { { path.characters_without_null_termination(), path.length() }, &st };
+    int rc = syscall(SC_statvfs, &params);
+    HANDLE_SYSCALL_RETURN_VALUE("lstat", rc, st);
+#else
+    ByteString path_string = path;
+    if (::statvfs(path_string.characters(), &st) < 0)
+        return Error::from_syscall("statvfs"sv, -errno);
     return st;
 #endif
 }

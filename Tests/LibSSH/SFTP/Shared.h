@@ -11,6 +11,7 @@
 #include <LibSSH/SFTP/Peer.h>
 #include <LibSSH/SFTP/Server.h>
 #include <LibSSH/Session.h>
+#include <LibTest/Macros.h>
 
 class PeerMock : public SSH::SFTP::Peer {
 public:
@@ -25,7 +26,9 @@ public:
 };
 
 inline constexpr auto g_initialization_packet = "\x00\x00\x00\x05\x01\x00\x00\x00\x03"sv;
-inline constexpr auto g_version_packet = "\x00\x00\x00\x05\x02\x00\x00\x00\x03"sv;
+inline constexpr auto g_version_packet = "\x00\x00\x00\x21"                                           // Size
+                                         "\x02\x00\x00\x00\x03"                                       // SSH_FXP_INIT + Version
+                                         "\x00\x00\x00\x13statvfs@openssh.com\x00\x00\x00\x01\x32"sv; // Extensions
 
 inline ErrorOr<void> server_process_data(SSH::SFTP::Server& server, ReadonlyBytes bytes)
 {
@@ -62,23 +65,27 @@ inline SSH::SFTP::Server make_initialized_server(Function<ErrorOr<void>(Message)
     return server;
 }
 
-inline ErrorOr<ByteBuffer> make_open_packet(StringView path, u32 request_id)
+inline ErrorOr<ByteBuffer> make_packet_from_payload(ReadonlyBytes payload)
+{
+    AllocatingMemoryStream packet;
+    TRY(packet.write_value<NetworkOrdered<u32>>(payload.size()));
+    TRY(packet.write_until_depleted(payload));
+
+    return TRY(packet.read_until_eof());
+}
+
+inline ErrorOr<ByteBuffer> make_open_packet(StringView path, u32 request_id, Optional<u32> pflags = {})
 {
     AllocatingMemoryStream inner;
 
     TRY(inner.write_value(SSH::SFTP::FXPMessageID::OPEN));
     TRY(inner.write_value<NetworkOrdered<u32>>(request_id));
     TRY(SSH::encode_string(inner, path));
-    TRY(inner.write_value<NetworkOrdered<u32>>(1 | 2)); // SSH_FXF_READ | SSH_FXF_WRITE
-    TRY(inner.write_value<NetworkOrdered<u32>>(0));     // No attributes.
+    TRY(inner.write_value<NetworkOrdered<u32>>(pflags.value_or(1 | 2))); // SSH_FXF_READ | SSH_FXF_WRITE
+    TRY(inner.write_value<NetworkOrdered<u32>>(0));                      // No attributes.
 
     auto payload = TRY(inner.read_until_eof());
-
-    AllocatingMemoryStream packet;
-    TRY(packet.write_value<NetworkOrdered<u32>>(payload.size()));
-    TRY(packet.write_until_depleted(payload));
-
-    return TRY(packet.read_until_eof());
+    return make_packet_from_payload(payload);
 }
 
 inline ErrorOr<void> check_status_message(Message const& message, SSH::SFTP::FXStatus expected_status, u32 request_id = 42)

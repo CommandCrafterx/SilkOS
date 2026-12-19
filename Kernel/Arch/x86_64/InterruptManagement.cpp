@@ -5,17 +5,17 @@
  */
 
 #include <AK/ByteReader.h>
+#include <AK/GenericShorthands.h>
 #include <Kernel/API/Syscall.h>
-#include <Kernel/Arch/Interrupts.h>
 #include <Kernel/Arch/x86_64/InterruptManagement.h>
 #include <Kernel/Arch/x86_64/Interrupts/APIC.h>
 #include <Kernel/Arch/x86_64/Interrupts/IOAPIC.h>
 #include <Kernel/Arch/x86_64/Interrupts/PIC.h>
-#include <Kernel/Arch/x86_64/Interrupts/PICSpuriousInterruptHandler.h>
 #include <Kernel/Boot/CommandLine.h>
 #include <Kernel/Firmware/ACPI/Parser.h>
 #include <Kernel/Interrupts/InterruptDisabler.h>
 #include <Kernel/Interrupts/SharedIRQHandler.h>
+#include <Kernel/Library/Panic.h>
 #include <Kernel/Memory/TypedMapping.h>
 #include <Kernel/Sections.h>
 #include <LibACPI/Definitions.h>
@@ -53,46 +53,64 @@ UNMAP_AFTER_INIT void InterruptManagement::initialize()
 void InterruptManagement::enumerate_interrupt_handlers(Function<void(GenericInterruptHandler&)> callback)
 {
     for (size_t i = 0; i < GENERIC_INTERRUPT_HANDLERS_COUNT; i++) {
-        auto& handler = get_interrupt_handler(i);
-        if (handler.type() == HandlerType::SharedIRQHandler) {
-            static_cast<SharedIRQHandler&>(handler).enumerate_handlers(callback);
+        auto* handler = m_interrupt_handler[i];
+        if (!handler)
             continue;
-        }
-        if (handler.type() != HandlerType::UnhandledInterruptHandler)
-            callback(handler);
+
+        if (handler->type() == HandlerType::SharedIRQHandler)
+            static_cast<SharedIRQHandler*>(handler)->enumerate_handlers(callback);
+        else
+            callback(*handler);
     }
 }
 
-IRQController& InterruptManagement::get_interrupt_controller(size_t index)
+void InterruptManagement::handle_interrupt(u16 interrupt_vector)
 {
-    return *m_interrupt_controllers[index];
+    GenericInterruptHandler* handler = nullptr;
+    // Note: we declare interrupt service routine offset 0x20 to 0x2f as
+    // reserved for when the PIC is disabled, so we can still route spurious
+    // IRQs to a different interrupt handlers at different location.
+    if (interrupt_vector >= pic_disabled_vector_base && interrupt_vector <= pic_disabled_vector_end) {
+        InterruptNumber irq = static_cast<InterruptNumber>(interrupt_vector - pic_disabled_vector_base);
+
+        VERIFY(first_is_one_of(irq, 7, 15));
+
+        dbgln("PIC: Spurious interrupt! (IRQ {})", irq.value());
+        PIC::spurious_eoi(irq);
+        return;
+    }
+
+    VERIFY(interrupt_vector >= IRQ_VECTOR_BASE && interrupt_vector <= (IRQ_VECTOR_BASE + GENERIC_INTERRUPT_HANDLERS_COUNT));
+    InterruptNumber irq = static_cast<InterruptNumber>(interrupt_vector - IRQ_VECTOR_BASE);
+    m_entropy_source.add_random_event(irq);
+
+    if (m_using_pic_mode && first_is_one_of(irq, 7, 15)) {
+        if ((PIC::get_isr() & (1u << irq.value())) == 0) {
+            dbgln("PIc: Spurious interrupt! (IRQ {})", irq.value());
+            PIC::spurious_eoi(irq);
+            return;
+        }
+    }
+
+    handler = m_interrupt_handler[irq.value()];
+
+    if (!handler)
+        PANIC("Interrupts: Unhandled interrupt vector: {}", interrupt_vector);
+
+    handler->increment_call_count();
+    handler->handle_interrupt();
+    handler->eoi();
 }
 
 InterruptNumber InterruptManagement::acquire_mapped_interrupt_number(InterruptNumber original_irq)
 {
-    if (!InterruptManagement::initialized()) {
-        // This is necessary, because we install UnhandledInterruptHandlers before we actually initialize the Interrupt Management object...
-        return original_irq;
-    }
     return InterruptManagement::the().get_mapped_interrupt_vector(original_irq);
-}
-
-InterruptNumber InterruptManagement::acquire_irq_number(InterruptNumber mapped_interrupt_vector)
-{
-    VERIFY(InterruptManagement::initialized());
-    return InterruptManagement::the().get_irq_vector(mapped_interrupt_vector);
 }
 
 InterruptNumber InterruptManagement::get_mapped_interrupt_vector(InterruptNumber original_irq)
 {
     // FIXME: For SMP configuration (with IOAPICs) use a better routing scheme to make redirections more efficient.
     return original_irq;
-}
-
-InterruptNumber InterruptManagement::get_irq_vector(InterruptNumber mapped_interrupt_vector)
-{
-    // FIXME: For SMP configuration (with IOAPICs) use a better routing scheme to make redirections more efficient.
-    return mapped_interrupt_vector;
 }
 
 NonnullLockRefPtr<IRQController> InterruptManagement::get_responsible_irq_controller(InterruptNumber interrupt_vector)
@@ -115,12 +133,6 @@ NonnullLockRefPtr<IRQController> InterruptManagement::get_responsible_irq_contro
     VERIFY_NOT_REACHED();
 }
 
-UNMAP_AFTER_INIT ErrorOr<Optional<PhysicalAddress>> InterruptManagement::find_madt_physical_address()
-{
-    dbgln("Early access to ACPI tables for interrupt setup");
-    return ACPI::Parser::the()->find_table("APIC"sv);
-}
-
 UNMAP_AFTER_INIT InterruptManagement::InterruptManagement()
 {
 }
@@ -134,9 +146,9 @@ UNMAP_AFTER_INIT void InterruptManagement::switch_to_pic_mode()
     m_interrupt_controllers.try_append(adopt_lock_ref(*new PIC())).release_value_but_fixme_should_propagate_errors();
     auto pic = static_ptr_cast<PIC>(m_interrupt_controllers[0]);
 
-    PICSpuriousInterruptHandler::initialize(pic, 7);
-    PICSpuriousInterruptHandler::initialize(pic, 15);
     dbgln("Interrupts: Detected {}", pic->model());
+
+    m_using_pic_mode = true;
 }
 
 UNMAP_AFTER_INIT void InterruptManagement::switch_to_ioapic_mode()
@@ -144,18 +156,17 @@ UNMAP_AFTER_INIT void InterruptManagement::switch_to_ioapic_mode()
     dmesgln("Interrupts: Switch to IOAPIC mode");
     InterruptDisabler disabler;
 
-    m_madt_physical_address = MUST(find_madt_physical_address());
-
-    if (!m_madt_physical_address.has_value()) {
+    auto madt_physical_address = ACPI::Parser::the()->find_table("APIC"sv);
+    if (!madt_physical_address.has_value()) {
         dbgln("Interrupts: ACPI MADT is not available, reverting to PIC mode");
         switch_to_pic_mode();
         return;
     }
 
-    dbgln("Interrupts: MADT @ P {}", m_madt_physical_address.value().as_ptr());
-    locate_apic_data();
+    dbgln("Interrupts: MADT @ {}", madt_physical_address.value());
+    locate_apic_data(*madt_physical_address);
     if (m_interrupt_controllers.size() == 1) {
-        if (get_interrupt_controller(0).type() == IRQControllerType::i8259) {
+        if (m_interrupt_controllers[0]->type() == IRQControllerType::i8259) {
             dmesgln("Interrupts: NO IOAPIC detected, Reverting to PIC mode.");
             return;
         }
@@ -167,9 +178,6 @@ UNMAP_AFTER_INIT void InterruptManagement::switch_to_ioapic_mode()
 
             pic->hard_disable();
             dbgln("Interrupts: Detected {} - Disabled", pic->model());
-
-            PICSpuriousInterruptHandler::initialize_for_disabled_master_pic(pic);
-            PICSpuriousInterruptHandler::initialize_for_disabled_slave_pic(pic);
         } else {
             dbgln("Interrupts: Detected {}", irq_controller->model());
         }
@@ -179,10 +187,9 @@ UNMAP_AFTER_INIT void InterruptManagement::switch_to_ioapic_mode()
     APIC::the().init_bsp();
 }
 
-UNMAP_AFTER_INIT void InterruptManagement::locate_apic_data()
+UNMAP_AFTER_INIT void InterruptManagement::locate_apic_data(PhysicalAddress madt_physical_address)
 {
-    VERIFY(m_madt_physical_address.has_value());
-    auto madt = Memory::map_typed<::ACPI::Structures::MADT>(m_madt_physical_address.value()).release_value_but_fixme_should_propagate_errors();
+    auto madt = Memory::map_typed<::ACPI::Structures::MADT>(madt_physical_address).release_value_but_fixme_should_propagate_errors();
 
     if (madt->flags & PCAT_COMPAT_FLAG)
         m_interrupt_controllers.try_append(adopt_lock_ref(*new PIC())).release_value_but_fixme_should_propagate_errors();
@@ -198,10 +205,8 @@ UNMAP_AFTER_INIT void InterruptManagement::locate_apic_data()
         }
         if (madt_entry->type == ::ACPI::Structures::MADTEntryType::InterruptSourceOverride) {
             auto* interrupt_override_entry = (::ACPI::Structures::MADTEntries::InterruptSourceOverride const*)madt_entry;
-            u32 global_system_interrupt = 0;
-            ByteReader::load<u32>(reinterpret_cast<u8 const*>(&interrupt_override_entry->global_system_interrupt), global_system_interrupt);
-            u16 flags = 0;
-            ByteReader::load<u16>(reinterpret_cast<u8 const*>(&interrupt_override_entry->flags), flags);
+            u32 global_system_interrupt = interrupt_override_entry->global_system_interrupt;
+            u16 flags = interrupt_override_entry->flags;
             MUST(m_isa_interrupt_overrides.try_empend(
                 interrupt_override_entry->bus,
                 interrupt_override_entry->source,
@@ -217,6 +222,97 @@ UNMAP_AFTER_INIT void InterruptManagement::locate_apic_data()
         entries_length -= entry_length;
         entry_index++;
     }
+}
+
+void InterruptManagement::set_interrupt_reserved(InterruptNumber interrupt_number, bool reserved)
+{
+    m_interrupt_handler_reserved[interrupt_number.value()] = reserved;
+}
+
+// Sets the reserved flag on `number_of_irqs` if it finds unused interrupt handler on
+// a contiguous range.
+ErrorOr<InterruptNumber> InterruptManagement::reserve_interrupt_handlers(size_t number_of_irqs)
+{
+    auto is_slot_available = [this](size_t index) {
+        return !m_interrupt_handler[index] && !m_interrupt_handler_reserved[index];
+    };
+
+    bool found_range = false;
+    InterruptNumber first_irq = 0;
+    SpinlockLocker locker(m_interrupt_handler_lock);
+    for (int start_irq = 0; start_irq < GENERIC_INTERRUPT_HANDLERS_COUNT; start_irq++) {
+        if (!is_slot_available(start_irq))
+            continue;
+
+        found_range = true;
+        for (size_t off = 1; off < number_of_irqs; off++) {
+            if (!is_slot_available(start_irq + off)) {
+                found_range = false;
+                break;
+            }
+        }
+
+        if (found_range) {
+            first_irq = start_irq;
+            break;
+        }
+    }
+
+    if (!found_range)
+        return Error::from_errno(EAGAIN);
+
+    for (auto irq = first_irq; irq < number_of_irqs; irq++)
+        set_interrupt_reserved(irq, true);
+
+    return first_irq;
+}
+
+void InterruptManagement::register_generic_interrupt_handler(InterruptNumber interrupt_number, GenericInterruptHandler& handler)
+{
+    VERIFY(interrupt_number < GENERIC_INTERRUPT_HANDLERS_COUNT);
+    auto*& handler_slot = m_interrupt_handler[interrupt_number.value()];
+    if (handler_slot == nullptr) {
+        handler_slot = &handler;
+        return;
+    }
+    if (handler_slot->is_shared_handler()) {
+        VERIFY(handler_slot->type() == HandlerType::SharedIRQHandler);
+        static_cast<SharedIRQHandler*>(handler_slot)->register_handler(handler);
+        return;
+    }
+    if (!handler_slot->is_shared_handler()) {
+        VERIFY(handler_slot->type() == HandlerType::IRQHandler);
+        auto& previous_handler = *handler_slot;
+
+        auto* shared_handler = SharedIRQHandler::initialize(interrupt_number, previous_handler, handler);
+        handler_slot = shared_handler;
+        VERIFY(handler_slot->type() == HandlerType::SharedIRQHandler);
+
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void InterruptManagement::unregister_generic_interrupt_handler(InterruptNumber interrupt_number, GenericInterruptHandler& handler)
+{
+    auto*& handler_slot = m_interrupt_handler[interrupt_number.value()];
+    VERIFY(handler_slot != nullptr);
+    if (handler_slot->is_shared_handler()) {
+        VERIFY(handler_slot->type() == HandlerType::SharedIRQHandler);
+        auto* shared_handler = static_cast<SharedIRQHandler*>(handler_slot);
+        shared_handler->unregister_handler(handler);
+        if (!shared_handler->sharing_devices_count()) {
+            handler_slot = nullptr;
+        }
+        return;
+    }
+    if (!handler_slot->is_shared_handler()) {
+        VERIFY(handler_slot->type() == HandlerType::IRQHandler);
+        static_cast<IRQHandler*>(handler_slot)->set_shared_with_others(false);
+        handler_slot = nullptr;
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 }

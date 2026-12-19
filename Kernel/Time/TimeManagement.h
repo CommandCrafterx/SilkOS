@@ -16,6 +16,8 @@
 #include <Kernel/API/TimePage.h>
 #include <Kernel/Forward.h>
 #include <Kernel/Library/LockRefPtr.h>
+#include <Kernel/Time/RealTimeClock.h>
+#include <Kernel/Time/TimeSource.h>
 #include <Kernel/UnixTypes.h>
 
 namespace Kernel {
@@ -33,40 +35,31 @@ enum class TimePrecision {
 class TimeManagement {
 
 public:
-    TimeManagement();
-    static void initialize(u32 cpu);
     static bool is_initialized();
     static TimeManagement& the();
 
-    static ErrorOr<void> register_hardware_timer(NonnullLockRefPtr<HardwareTimerBase>);
+    void initialize();
 
-    static u64 scheduler_current_time();
+    ErrorOr<void> register_hardware_timer(NonnullLockRefPtr<HardwareTimerBase>);
+    ErrorOr<void> register_time_source(NonnullLockRefPtr<TimeSource>);
+    ErrorOr<void> register_rtc(NonnullOwnPtr<RealTimeClock>);
 
-    static ErrorOr<void> validate_clock_id(clockid_t);
+    u64 scheduler_current_time();
+
     // This API cannot distinguish returned time types; prefer the clock-specific functions instead.
-    Duration current_time(clockid_t) const;
-    MonotonicTime monotonic_time(TimePrecision = TimePrecision::Coarse) const;
-    MonotonicTime monotonic_time_raw() const
-    {
-        // TODO: implement
-        return monotonic_time(TimePrecision::Precise);
-    }
+    Duration current_time(clockid_t);
+    MonotonicTime monotonic_time(TimePrecision = TimePrecision::Coarse);
+
     UnixDateTime epoch_time(TimePrecision = TimePrecision::Precise) const;
     void set_epoch_time(UnixDateTime);
     time_t ticks_per_second() const;
-    static UnixDateTime boot_time();
+    UnixDateTime boot_time();
     Duration clock_resolution() const;
 
-    bool is_system_timer(HardwareTimerBase const&) const;
+    ErrorOr<void> enable_profile_timer();
+    ErrorOr<void> disable_profile_timer();
 
-    void increment_time_since_boot();
-
-    static bool is_hpet_periodic_mode_allowed();
-
-    bool enable_profile_timer();
-    bool disable_profile_timer();
-
-    u64 uptime_ms() const;
+    u64 uptime_ms();
     static UnixDateTime now();
 
     // FIXME: Most likely broken, because it does not check m_update[12] for in-progress updates.
@@ -74,34 +67,26 @@ public:
     // FIXME: Most likely broken, because it does not check m_update[12] for in-progress updates.
     void set_remaining_epoch_time_adjustment(Duration adjustment) { m_remaining_epoch_time_adjustment = adjustment; }
 
-    bool can_query_precise_time() const { return m_can_query_precise_time.was_set(); }
-
     Memory::VMObject& time_page_vmobject();
 
 private:
-    TimePage& time_page();
-    void update_time_page();
-
 #if ARCH(X86_64)
-    bool probe_and_set_x86_hardware_timers();
+    void probe_and_set_x86_hardware_timers();
     void increment_time_since_boot_hpet();
 #elif ARCH(AARCH64)
-    bool probe_and_set_aarch64_hardware_timers();
+    void probe_and_set_aarch64_hardware_timers();
 #elif ARCH(RISCV64)
-    bool probe_and_set_riscv64_hardware_timers();
+    void probe_and_set_riscv64_hardware_timers();
 #else
 #    error Unknown architecture
 #endif
     Vector<HardwareTimerBase*> scan_and_initialize_periodic_timers();
     Vector<HardwareTimerBase*> scan_for_non_periodic_timers();
 
-    void set_system_timer(HardwareTimerBase&);
     void system_timer_callback();
-    static void system_timer_tick();
     void update_time();
 
-    // FIXME: Use a function prototype and share it with the hardware implementations.
-    Function<u64(u64&, u32&, bool)> m_read_time_from_hardware { nullptr };
+    bool m_initialized { false };
 
     // Variables between m_update1 and m_update2 are synchronized
     // FIXME: Replace m_update1 and m_update2 with a SpinlockLocker
@@ -112,17 +97,17 @@ private:
     Duration m_remaining_epoch_time_adjustment {};
     Atomic<u32> m_update2 { 0 };
 
-    u32 m_time_ticks_per_second { 0 }; // may be different from interrupts/second (e.g. hpet)
-    // If you set this, ensure to have provided a valid m_read_time_from_hardware.
-    SetOnce m_can_query_precise_time;
+    Vector<NonnullLockRefPtr<HardwareTimerBase>> m_hardware_timers;
+    Vector<NonnullLockRefPtr<TimeSource>> m_time_sources;
+    Vector<NonnullOwnPtr<RealTimeClock>> m_rtc_devices;
 
     LockRefPtr<HardwareTimerBase> m_system_timer;
-    LockRefPtr<HardwareTimerBase> m_time_keeper_timer;
+    LockRefPtr<TimeSource> m_time_source;
 
     Atomic<u32> m_profile_enable_count { 0 };
     LockRefPtr<HardwareTimerBase> m_profile_timer;
 
-    NonnullOwnPtr<Memory::Region> m_time_page_region;
+    OwnPtr<Memory::Region> m_time_page_region;
 };
 
 }

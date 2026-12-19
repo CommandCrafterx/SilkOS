@@ -216,3 +216,51 @@ TEST_CASE(alias)
     auto result = TRY_OR_FAIL(interpreter->evaluate("\\_SB_.TST0"sv));
     EXPECT_EQ(MUST(result.as<u64>()), 0x1234ul);
 }
+
+TEST_CASE(event_and_thermal_zone)
+{
+    auto interpreter = TRY_OR_FAIL(load_test_table("event_and_thermal_zone.aml"sv));
+
+    auto event_path = TRY_OR_FAIL(ACPI::AML::NameString::from_string_view("\\EVT0"sv));
+    auto event = TRY_OR_FAIL(interpreter->find_node_in_root(event_path));
+    EXPECT(event->type() == ACPI::AML::NodeType::Event);
+
+    auto zone_path = TRY_OR_FAIL(ACPI::AML::NameString::from_string_view("\\THM0"sv));
+    auto zone = TRY_OR_FAIL(interpreter->find_node_in_root(zone_path));
+    EXPECT(zone->type() == ACPI::AML::NodeType::ThermalZone);
+
+    auto nested_event = TRY_OR_FAIL(zone->find_child("EVT1"sv));
+    EXPECT(nested_event->type() == ACPI::AML::NodeType::Event);
+
+    auto nested_value = TRY_OR_FAIL(interpreter->evaluate("\\THM0.VAL0"sv));
+    EXPECT_EQ(MUST(nested_value.as<u64>()), 0x1234ul);
+    auto sibling_value = TRY_OR_FAIL(interpreter->evaluate("\\VAL1"sv));
+    EXPECT_EQ(MUST(sibling_value.as<u64>()), 0x5678ul);
+}
+
+TEST_CASE(namestring_target)
+{
+    auto interpreter = TRY_OR_FAIL(load_test_table("namestring_target.aml"sv));
+
+    Vector<ACPI::AML::Object> arguments;
+    MUST(arguments.try_append(ACPI::AML::Object(u64(0x42))));
+    auto result = TRY_OR_FAIL(interpreter->evaluate("\\TEST"sv, arguments));
+    EXPECT_EQ(MUST(result.as<u64>()), 0x45ul);
+}
+
+TEST_CASE(conditional_reference)
+{
+    auto interpreter = TRY_OR_FAIL(load_test_table("conditional_reference.aml"sv));
+
+    auto present = TRY_OR_FAIL(interpreter->evaluate("\\PRES"sv));
+    EXPECT_EQ(MUST(present.as<u64>()), 1ul);
+
+    auto referenced_value = TRY_OR_FAIL(interpreter->evaluate("\\PREF"sv));
+    EXPECT_EQ(MUST(referenced_value.as<u64>()), 0x43ul);
+
+    auto missing = TRY_OR_FAIL(interpreter->evaluate("\\MISS"sv));
+    EXPECT_EQ(MUST(missing.as<u64>()), 0ul);
+
+    auto unchanged = TRY_OR_FAIL(interpreter->evaluate("\\MPRV"sv));
+    EXPECT_EQ(MUST(unchanged.as<u64>()), 0x55ul);
+}

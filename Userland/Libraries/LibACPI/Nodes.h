@@ -50,6 +50,7 @@ public:
     virtual StringView kind() const override { return "Name"sv; }
 
     Object& data() { return m_data; }
+    void set_data(Object value) { m_data = move(value); }
 
 protected:
     Object m_data;
@@ -104,6 +105,12 @@ public:
 
 private:
     u8 m_sync_flags { 0 };
+};
+
+class EventNode : public Node {
+public:
+    virtual NodeType type() const override { return NodeType::Event; }
+    virtual StringView kind() const override { return "Event"sv; }
 };
 
 class OperationRegionNode : public Node {
@@ -236,6 +243,12 @@ public:
 private:
     u8 m_system_level { 0 };
     u16 m_resource_order { 0 };
+};
+
+class ThermalZoneNode : public Node {
+public:
+    virtual NodeType type() const override { return NodeType::ThermalZone; }
+    virtual StringView kind() const override { return "Thermal Zone"sv; }
 };
 
 }
