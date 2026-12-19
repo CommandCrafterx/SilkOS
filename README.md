@@ -5,6 +5,9 @@
 ![GitHub Issues or Pull Requests](https://img.shields.io/github/issues/Commandcrafterx/SilkOS?logo=target&logoColor=white)
 ![Commit Activity](https://img.shields.io/github/commit-activity/m/CommandCrafterx/SilkOS)
 
+[![SilkOS (GNU, x86_64)](https://img.shields.io/github/check-runs/CommandCrafterx/SilkOS/master?nameFilter=SilkOS%20%28GNU%2C%20x86_64%29%20%2F%20CI&label=SilkOS%20%28GNU%2C%20x86_64%29)](https://github.com/CommandCrafterx/SilkOS/actions/workflows/ci.yml?query=branch%3Amaster)
+[![SilkOS (GNU, aarch64)](https://img.shields.io/github/check-runs/CommandCrafterx/SilkOS/master?nameFilter=SilkOS%20%28GNU%2C%20aarch64%29%20%2F%20CI&label=SilkOS%20%28GNU%2C%20aarch64%29)](https://github.com/CommandCrafterx/SilkOS/actions/workflows/ci.yml?query=branch%3Amaster)
+
 # 🚧 Under Construction 🚧
 
 ## SerenityOS Authors
